@@ -116,6 +116,7 @@ export type IdConfig = z.infer<typeof idConfigSchema>;
 export type NameConfig = z.infer<typeof nameConfigSchema>;
 export type Version3Config = z.infer<typeof version3Schema>;
 export type CategoryReference = z.infer<typeof categoryReference>;
+export type IntegrationRule = z.infer<typeof integrationRule>;
 export type IntegrationConfig = z.infer<typeof configSchema>;
 export type ResolvedIntegrationRules = Record<
   string,

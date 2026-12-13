@@ -100,6 +100,10 @@ PaymentIntent references, business metadata candidates, and a flow-style YAML
 fragment to add under `stripe.integrations`. Replace the integration label and
 Actual category placeholders. A selector is suggested only when there is one
 distinct metadata key/value candidate; otherwise choose it explicitly.
+With `--human-output`, these diagnostics instead identify the payment and show
+indented, copyable YAML to add under `stripe.integrations`, with sample Actual
+group and category names to replace. Existing integrations with unmatched events
+are distinguished from missing integration sections.
 Only standard event/plan/product/price metadata fields are shown, not customer,
 contact, IP, or order metadata. Custom fields may require inspecting the
 referenced payment. Suggestions never apply mappings or change the config.

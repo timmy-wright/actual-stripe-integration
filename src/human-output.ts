@@ -1,4 +1,10 @@
-import { type buildPayoutReport, payoutIssueMessages } from './payouts.js';
+import { stringify } from 'yaml';
+import {
+  type buildPayoutReport,
+  type PayoutBatch,
+  payoutIssueMessages,
+} from './payouts.js';
+import type { IntegrationConfigHint, Purchase } from './preview.js';
 
 type PayoutReport = ReturnType<typeof buildPayoutReport>;
 type Payout = PayoutReport['payouts'][number];
@@ -76,7 +82,41 @@ function categoryDifferences(payout: Payout, currency: string): string[] {
       ];
 }
 
-export function formatHumanPayoutReport(report: PayoutReport): string {
+function integrationConfigLines(hint: IntegrationConfigHint): string[] {
+  const yaml = stringify(
+    {
+      'new-integration': {
+        ...hint.rule,
+        events: hint.rule.events.map((event) => ({
+          ...event,
+          'actual-group': 'Income',
+          'actual-category-name': 'Event Income',
+        })),
+      },
+    },
+    { lineWidth: 0 },
+  );
+  return [
+    `Payment ${hint.paymentIntentId} ${hint.reason === 'missing-integration' ? 'has no integration section' : 'has no matching event'} in the config.`,
+    'Add this under stripe.integrations (replace the label and sample Actual names):',
+    ...(hint.needsMetadataSelection
+      ? [
+          'Choose the metadata key and event pattern explicitly; they could not be determined unambiguously.',
+        ]
+      : []),
+    '',
+    ...yaml
+      .trimEnd()
+      .split('\n')
+      .map((line) => `    ${line}`),
+    '',
+  ];
+}
+
+export function formatHumanPayoutReport(
+  report: PayoutReport,
+  batches: PayoutBatch[],
+): string {
   if (report.payouts.length === 0) {
     return 'No Stripe payouts found in the selected date range.';
   }
@@ -86,7 +126,28 @@ export function formatHumanPayoutReport(report: PayoutReport): string {
   }
   const lines = report.payouts.flatMap((payout) => {
     const prefix = `* Stripe transaction ${payout.payoutId} on ${payout.arrivalDate}`;
+    const purchases = new Map<string, Purchase>();
+    const batch = batches.find(
+      (candidate) => candidate.payout.id === payout.payoutId,
+    );
+    for (const movement of batch?.movements ?? []) {
+      if (movement.purchase?.integrationConfigHint) {
+        purchases.set(
+          `${movement.id}: ${movement.purchase.issues.join('; ')}`,
+          movement.purchase,
+        );
+      }
+    }
     return payout.issues.flatMap((issue) => {
+      const purchase = purchases.get(issue);
+      const hint = purchase?.integrationConfigHint;
+      if (hint) {
+        return purchase.issues.flatMap((paymentIssue) =>
+          paymentIssue === hint.issue
+            ? integrationConfigLines(hint)
+            : [`${prefix}: ${paymentIssue}`],
+        );
+      }
       if (issue === payoutIssueMessages.missingActual) {
         return [
           `${prefix} missing in Actual (within the searched date range).`,

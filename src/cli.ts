@@ -268,7 +268,7 @@ export async function runCli(args: string[]): Promise<number> {
           });
           console.log(
             values['human-output']
-              ? `${formatFixSummary(result.fixes)}\n${formatHumanPayoutReport(result.report)}`
+              ? `${formatFixSummary(result.fixes)}\n${formatHumanPayoutReport(result.report, batches)}`
               : JSON.stringify(
                   { ...result.report, fixes: result.fixes },
                   null,
@@ -290,7 +290,7 @@ export async function runCli(args: string[]): Promise<number> {
       );
       console.log(
         values['human-output']
-          ? formatHumanPayoutReport(report)
+          ? formatHumanPayoutReport(report, batches)
           : JSON.stringify(report, null, 2),
       );
       return report.needsReview ? 2 : 0;

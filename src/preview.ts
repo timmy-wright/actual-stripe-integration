@@ -1,4 +1,4 @@
-import { type IdConfig } from './config.js';
+import { type IdConfig, type IntegrationRule } from './config.js';
 import { type DateRange } from './dates.js';
 
 export type IntegrationAllocation = {
@@ -16,11 +16,20 @@ export type ProductLine = {
   integration?: IntegrationAllocation;
 };
 
+export type IntegrationConfigHint = {
+  issue: string;
+  paymentIntentId: string;
+  reason: 'missing-integration' | 'unmatched-event';
+  rule: IntegrationRule;
+  needsMetadataSelection: boolean;
+};
+
 export type Purchase = {
   amount: number;
   currency: string;
   lines: ProductLine[];
   issues: string[];
+  integrationConfigHint?: IntegrationConfigHint;
 };
 
 export type Movement = {

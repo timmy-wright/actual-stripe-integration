@@ -3,6 +3,7 @@ import { access, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 import {
   readActualConnection,
   readActualPayoutData,
@@ -12,7 +13,7 @@ import type { ActualTransaction } from './actual.js';
 import { runCli } from './cli.js';
 import { parseDateRange } from './dates.js';
 import { collectPayouts, payoutSearchRange } from './payouts.js';
-import { type IdConfig, type NameConfig } from './config.js';
+import { type IdConfig, type NameConfig, parseConfig } from './config.js';
 import * as stripeAdapter from './stripe.js';
 import { createPayoutFixture, payout } from './test/payout-fixture.js';
 import {
@@ -1111,6 +1112,27 @@ describe('payout validation CLI', () => {
   });
 
   describe('human-readable output', () => {
+    async function integrationAudit(
+      options: Parameters<typeof createPayoutFixture>[0],
+      humanOutput = true,
+    ) {
+      sdk.getTransactions.mockResolvedValue([deposit()]);
+      return audit(
+        { noCheckout: true, ...options },
+        humanOutput ? ['--human-output'] : [],
+        payoutArgs.map((arg) =>
+          arg === namedConfigPath ? integrationOnlyConfigPath : arg,
+        ),
+      );
+    }
+
+    function integrationYaml(output: string) {
+      return output
+        .split('\n')
+        .filter((line) => line.startsWith('    '))
+        .join('\n');
+    }
+
     it('reports a missing deposit with its Stripe payout ID and arrival date', async () => {
       expect((await audit({}, ['--human-output'])).code).toBe(2);
       expect(stdout).toEqual([
@@ -1121,30 +1143,166 @@ describe('payout validation CLI', () => {
     it.each([false, true])(
       'includes missing integration setup details without customer metadata (human output: %s)',
       async (humanOutput) => {
-        sdk.getTransactions.mockResolvedValue([deposit()]);
-        const result = await audit(
+        const result = await integrationAudit(
           {
-            noCheckout: true,
             charge: {
               application: 'ca_missing',
               metadata: { plan: 'plan-example', email: 'private-email-value' },
             },
           },
-          humanOutput ? ['--human-output'] : [],
-          payoutArgs.map((arg) =>
-            arg === namedConfigPath ? integrationOnlyConfigPath : arg,
-          ),
+          humanOutput,
         );
         expect(result.code).toBe(2);
-        const output = humanOutput
+        const output: string = humanOutput
           ? stdout.join('\n')
           : result.report.payouts[0].issues.join('\n');
         expect(output).toContain('ca_missing');
         expect(output).toContain('plan-example');
-        expect(output).toContain('"eventIdMetadataKey":"plan"');
-        expect(output).toContain('Add under stripe.integrations:');
+        if (humanOutput) {
+          expect(output).toContain(
+            'Payment pi_payment has no integration section in the config.',
+          );
+          const yaml = integrationYaml(output);
+          expect(parseYaml(yaml)).toEqual({
+            'new-integration': {
+              applicationId: 'ca_missing',
+              eventIdMetadataKey: 'plan',
+              events: [
+                {
+                  pattern: 'plan-example',
+                  'actual-group': 'Income',
+                  'actual-category-name': 'Event Income',
+                },
+              ],
+            },
+          });
+          expect(() =>
+            parseConfig(`version: 3
+actual:
+  accountName: Stripe
+  feesCategory:
+    actual-category-id: fees
+stripe:
+  integrations:
+${yaml}
+`),
+          ).not.toThrow();
+          expect(output).not.toContain('Business metadata candidates:');
+        } else {
+          expect(output).toContain('"eventIdMetadataKey":"plan"');
+          expect(output).toContain('Add under stripe.integrations:');
+          expect(output).not.toContain('has no integration section');
+        }
         expect(output).not.toContain('private-email-value');
         expect(output).not.toContain('Actual category totals differ');
+      },
+    );
+
+    it('distinguishes an unmatched event from a missing integration section', async () => {
+      const result = await integrationAudit({
+        charge: {
+          application: 'ca_example',
+          metadata: { event_code: 'unmapped-event' },
+        },
+      });
+      expect(result.code).toBe(2);
+      expect(stdout.join('\n')).toContain(
+        'Payment pi_payment has no matching event in the config.',
+      );
+      expect(stdout.join('\n')).toContain('pattern: unmapped-event');
+      expect(stdout.join('\n')).not.toContain('has no integration section');
+    });
+
+    it.each([
+      ['missing metadata', {}],
+      [
+        'ambiguous metadata',
+        { plan: 'plan-example', event_id: 'event-example' },
+      ],
+    ])('does not invent a selector for %s', async (_label, metadata) => {
+      const result = await integrationAudit({
+        charge: { application: 'ca_missing', metadata },
+      });
+      expect(result.code).toBe(2);
+      const output = stdout.join('\n');
+      expect(output).toContain(
+        'Choose the metadata key and event pattern explicitly',
+      );
+      const yaml = integrationYaml(output);
+      expect(parseYaml(yaml)['new-integration']).toMatchObject({
+        applicationId: 'ca_missing',
+        eventIdMetadataKey: 'replace-with-metadata-key',
+        events: [{ pattern: 'replace-with-metadata-value' }],
+      });
+    });
+
+    it('keeps other payment issues alongside the integration suggestion', async () => {
+      const result = await integrationAudit({
+        charge: {
+          paid: false,
+          application: 'ca_missing',
+          metadata: { plan: 'plan-example' },
+        },
+      });
+      expect(result.code).toBe(2);
+      const output = stdout.join('\n');
+      expect(output).toContain(
+        'Charge is not a successfully captured payment.',
+      );
+      expect(output).toContain(
+        'Payment pi_payment has no integration section in the config.',
+      );
+    });
+
+    it.each(['plan*[1]', 'plan: "quoted"\nstripe: {}\u001b[31m'])(
+      'renders safely copyable YAML for metadata %j',
+      async (value) => {
+        const result = await integrationAudit({
+          charge: {
+            application: 'ca_missing',
+            metadata: { plan: value },
+          },
+        });
+        expect(result.code).toBe(2);
+        const output = stdout.join('\n');
+        const yaml = integrationYaml(output);
+        const rule = parseYaml(yaml)['new-integration'];
+        expect(rule.applicationId).toBe('ca_missing');
+        const server = await createPayoutFixture({
+          noCheckout: true,
+          charge: { application: 'ca_missing', metadata: { plan: value } },
+        });
+        try {
+          const movements = await stripeAdapter.collectMovements(
+            server.stripe,
+            parseDateRange('2025-12-01', '2026-02-01'),
+            {
+              suggested: {
+                ...rule,
+                events: [
+                  {
+                    pattern: rule.events[0].pattern,
+                    categoryId: 'conference-category-id',
+                  },
+                ],
+              },
+            },
+          );
+          expect(movements[0]?.purchase).toMatchObject({
+            issues: [],
+            lines: [
+              {
+                integration: {
+                  eventId: value,
+                  categoryId: 'conference-category-id',
+                },
+              },
+            ],
+          });
+        } finally {
+          await server.close();
+        }
+        expect(output).not.toContain('\u001b');
       },
     );
 
