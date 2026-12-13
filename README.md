@@ -4,7 +4,7 @@ Read-only TypeScript CLI for previewing Stripe activity as categorised Actual
 Budget entries. Receipts are mapped by Stripe product name or ID; recorded Stripe
 fees are shown separately.
 
-**No command imports transactions.** `validate-actual` and version 2 `preview`
+**No command imports transactions.** `validate-actual`, `validate-payouts`, and version 2 `preview`
 read Actual accounts, category groups, and categories. The preview is a
 review report, not an import-ready Actual API payload.
 
@@ -143,6 +143,80 @@ down the SDK and removes that directory after success or a handled failure.
 Abrupt process termination can leave a temporary copy. No transaction, account,
 or category mutation methods are called.
 
+## Validate payout deposits and coding
+
+Use `validate-payouts` when a Stripe payout is recorded as a bank deposit split
+between income categories and Stripe fees:
+
+```sh
+npm run build
+node --env-file=.env dist/cli.js validate-payouts \
+  --config config.yaml --currency NZD --from 2026-01-01 --to 2026-02-01
+```
+
+The receiving bank account is the **Actual account in your config**:
+`actual.accountName` in version 2, or `actual.accountId` in version 1. There is
+no separate account argument. Product and fees category mappings use that same
+configuration. Use a config pointing to the receiving bank account, not a
+separate Stripe clearing account.
+
+Set `STRIPE_SECRET_KEY` and the Actual connection variables above. The Stripe
+key needs **Payouts read permission**, the preview permissions below, and Products
+read permission for version 2.
+
+Dates select payouts by **expected arrival date**, not payment creation date.
+As with preview, the UTC start is inclusive and the end exclusive. The command
+retrieves all balance transactions belonging to each eligible payout, including
+payments made before the selected period, and excludes that payout's own
+balance withdrawal from the income allocation.
+
+The command downloads a private temporary Actual budget copy and checks:
+
+- The deposit amount equals the payout, and its split lines sum to the deposit.
+- Amounts assigned to each Actual category equal the allocation of Stripe
+  products, refunds, and recorded fees. Multiple lines in one category are
+  summed; their ordering does not matter.
+- The itemised Stripe net equals the payout amount. Unknown products, ambiguous
+  refunds, unsupported activity, and currency mismatches require review.
+
+Matching prefers an exact payout ID or supported bank trace reference in
+Actual's imported ID, imported description, notes, or payee name. Without such a
+reference, it requires a Stripe-labelled deposit with the exact amount and a
+unique match within **three calendar days either side** of the arrival date.
+The report distinguishes `payout-id`, `bank-reference`, and `amount-date`
+matches. Date/amount matching is heuristic, not proof of payout identity.
+Conflicting references, duplicate candidates, and candidates shared between
+payouts require review; a reference-confirmed deposit cannot be claimed by an
+amount/date match to another payout.
+
+Use `--date-tolerance-days 5` to widen the search, or `0` for same-day fallback
+matches. Actual transactions are searched from the selected start minus that
+tolerance through the last selected day plus the tolerance, inclusive. A
+missing match means none was found **within this search range**. Exact-reference
+matches can use any date within that searched range.
+
+`--currency` explicitly specifies the Actual budget currency, since Actual
+transactions do not carry individual currency codes. This command currently
+supports two-decimal budget currencies such as NZD, AUD, USD, EUR, and GBP.
+It never infers exchange rates or compares foreign-currency ledger amounts as
+budget-currency amounts.
+
+[Stripe cannot itemise manual payouts](https://docs.stripe.com/payouts/reconciliation).
+Manual, unpaid, or not-yet-reconciled payouts are reported as requiring review,
+not silently skipped or marked correct.
+
+The command prints one JSON report with payout and matched Actual transaction
+IDs, candidate IDs, matching methods, expected and actual category totals,
+amounts, and issues. Amounts are integer hundredths of the indicated currency.
+Exit codes are `0` when all selected payouts pass, `2` when any require review,
+and `1` for invalid input or an operational failure. An empty payout list is
+reported explicitly as `payouts: []`. No partial report is printed on an API
+failure.
+
+No transactions, splits, payees, or categories are changed. The temporary
+budget is removed after success or a handled failure; abrupt termination can
+leave a temporary copy. Reports contain private financial information.
+
 ## Preview Stripe activity
 
 ```sh
@@ -243,8 +317,9 @@ protect any output you choose to redirect to a file.
 
 ## Credentials
 
-`prepare-config` and `preview` use `STRIPE_SECRET_KEY`. `validate-actual` and
-version 2 `preview` use the Actual connection settings listed above.
+`prepare-config`, `preview`, and `validate-payouts` use `STRIPE_SECRET_KEY`.
+`validate-actual`, `validate-payouts`, and version 2 `preview` use the Actual
+connection settings listed above.
 Offline `validate` needs no credentials. Keep secrets out of YAML and
 source control; `.env` files are gitignored except for `.env.example`.
 

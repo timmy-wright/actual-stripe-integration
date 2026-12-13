@@ -32,7 +32,7 @@ export type ResolvedNameConfig = {
   products: Record<string, string>;
 };
 export type ResolvedActualConfig = IdConfig | ResolvedNameConfig;
-type ActualValidationResult =
+export type ActualValidationResult =
   | { valid: true; config: ResolvedActualConfig; issues: [] }
   | { valid: false; issues: ActualValidationIssue[] };
 
@@ -221,15 +221,61 @@ function actualError(error: unknown, stage: string): Error {
   );
 }
 
+type ActualSdk = typeof import('@actual-app/api');
+export type ActualTransaction = Awaited<
+  ReturnType<ActualSdk['getTransactions']>
+>[number];
+export type ActualPayoutData =
+  | { valid: false; issues: ActualValidationIssue[] }
+  | {
+      valid: true;
+      config: ResolvedActualConfig;
+      issues: [];
+      transactions: ActualTransaction[];
+      payees: Awaited<ReturnType<ActualSdk['getPayees']>>;
+    };
+
+async function readReferences(api: ActualSdk, config: IntegrationConfig) {
+  const accounts = await api.getAccounts();
+  const categories = await api.getCategories();
+  const groups = config.version === 2 ? await api.getCategoryGroups() : [];
+  return resolveReferences(config, accounts, categories, groups);
+}
+
 export async function validateActual(
   config: IntegrationConfig,
   connection: ActualConnection,
 ): Promise<ActualValidationResult> {
-  let api: typeof import('@actual-app/api') | undefined;
+  return withActualBudget(connection, (api) => readReferences(api, config));
+}
+
+export async function readActualPayoutData(
+  config: IntegrationConfig,
+  connection: ActualConnection,
+  range: { from: string; to: string },
+): Promise<ActualPayoutData> {
+  return withActualBudget(connection, async (api) => {
+    const result = await readReferences(api, config);
+    if (!result.valid) return result;
+    const transactions = await api.getTransactions(
+      result.config.actual.accountId,
+      range.from,
+      range.to,
+    );
+    const payees = await api.getPayees();
+    return { ...result, transactions, payees };
+  });
+}
+
+async function withActualBudget<T>(
+  connection: ActualConnection,
+  read: (api: ActualSdk) => Promise<T>,
+): Promise<T> {
+  let api: ActualSdk | undefined;
   let directory: string | undefined;
   let stage = 'loading the SDK';
   const errors: Error[] = [];
-  let result: ActualValidationResult | undefined;
+  let result: { value: T } | undefined;
   try {
     api = await import('@actual-app/api');
     stage = 'creating the temporary budget directory';
@@ -248,11 +294,8 @@ export async function validateActual(
         ? {}
         : { password: connection.encryptionPassword },
     );
-    stage = 'reading accounts and categories';
-    const accounts = await api.getAccounts();
-    const categories = await api.getCategories();
-    const groups = config.version === 2 ? await api.getCategoryGroups() : [];
-    result = resolveReferences(config, accounts, categories, groups);
+    stage = 'reading budget data';
+    result = { value: await read(api) };
   } catch (error) {
     errors.push(actualError(error, stage));
   } finally {
@@ -285,5 +328,5 @@ export async function validateActual(
   if (!result) {
     throw new Error('Actual validation completed without a result.');
   }
-  return result;
+  return result.value;
 }

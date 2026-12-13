@@ -7,6 +7,7 @@ import { readActualConnection, validateActual } from './actual.js';
 import { runCli } from './cli.js';
 import { type IdConfig, type NameConfig } from './config.js';
 import * as stripeAdapter from './stripe.js';
+import { createPayoutFixture, payout } from './test/payout-fixture.js';
 import {
   balance,
   chargeFixture,
@@ -22,6 +23,8 @@ const sdk = vi.hoisted(() => ({
   getAccounts: vi.fn<ActualSdk['getAccounts']>(),
   getCategories: vi.fn<ActualSdk['getCategories']>(),
   getCategoryGroups: vi.fn<ActualSdk['getCategoryGroups']>(),
+  getTransactions: vi.fn<ActualSdk['getTransactions']>(),
+  getPayees: vi.fn<ActualSdk['getPayees']>(),
   shutdown: vi.fn<ActualSdk['shutdown']>(),
 }));
 vi.mock('@actual-app/api', () => sdk);
@@ -116,6 +119,387 @@ beforeEach(() => {
     { id: 'income', name: 'Income', hidden: false, is_income: true },
   ]);
   sdk.shutdown.mockResolvedValue(undefined);
+  sdk.getTransactions.mockResolvedValue([]);
+  sdk.getPayees.mockResolvedValue([]);
+});
+
+function deposit(
+  overrides: Partial<
+    Awaited<ReturnType<ActualSdk['getTransactions']>>[number]
+  > = {},
+) {
+  const account = 'stripe-account-id';
+  return {
+    id: 'actual_deposit',
+    account,
+    date: '2026-01-05',
+    amount: 14535,
+    imported_payee: 'Direct Credit Trf TESTREF123 Stripe',
+    is_parent: true,
+    subtransactions: [
+      {
+        id: 'actual_member',
+        account,
+        date: '2026-01-05',
+        amount: 5000,
+        category: 'membership-category-id',
+        is_child: true,
+        parent_id: 'actual_deposit',
+      },
+      {
+        id: 'actual_conference',
+        account,
+        date: '2026-01-05',
+        amount: 10000,
+        category: 'conference-category-id',
+        is_child: true,
+        parent_id: 'actual_deposit',
+      },
+      {
+        id: 'actual_fee',
+        account,
+        date: '2026-01-05',
+        amount: -465,
+        category: 'stripe-fees-category-id',
+        is_child: true,
+        parent_id: 'actual_deposit',
+      },
+    ],
+    ...overrides,
+  };
+}
+
+describe('payout validation CLI', () => {
+  const payoutArgs = [
+    'validate-payouts',
+    '--config',
+    namedConfigPath,
+    '--currency',
+    'NZD',
+    '--from',
+    '2026-01-01',
+    '--to',
+    '2026-02-01',
+  ];
+
+  async function audit(
+    options: Parameters<typeof createPayoutFixture>[0] = {},
+    extra: string[] = [],
+    argv = payoutArgs,
+  ) {
+    const server = await createPayoutFixture(options);
+    try {
+      vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_fixture_only');
+      vi.spyOn(stripeAdapter, 'createStripeClient').mockReturnValue(
+        server.stripe,
+      );
+      const code = await runCli([...argv, ...extra]);
+      return {
+        code,
+        report: stdout.length ? JSON.parse(stdout[0] ?? '') : undefined,
+        requests: server.requests,
+      };
+    } finally {
+      await server.close();
+    }
+  }
+
+  it('audits payouts against the configured Actual account, including old purchases and paginated Stripe results', async () => {
+    sdk.getTransactions.mockResolvedValue([deposit()]);
+    const result = await audit();
+    expect(result.code, stderr.join('\n')).toBe(0);
+    expect(result.report).toMatchObject({
+      mode: 'validate-payouts',
+      accountId: 'stripe-account-id',
+      currency: 'nzd',
+      needsReview: false,
+      payouts: [
+        {
+          payoutId: 'po_first',
+          status: 'valid',
+          matchMethod: 'bank-reference',
+          actualTransactionId: 'actual_deposit',
+          expectedAmount: 14535,
+          actualAmount: 14535,
+          expectedCategories: [
+            { categoryId: 'conference-category-id', amount: 10000 },
+            { categoryId: 'membership-category-id', amount: 5000 },
+            { categoryId: 'stripe-fees-category-id', amount: -465 },
+          ],
+          issues: [],
+        },
+      ],
+    });
+    expect(
+      result.requests
+        .find((url) => url.pathname === '/v1/payouts')
+        ?.searchParams.get('arrival_date[lt]'),
+    ).toBe('1769904000');
+    const balanceRequests = result.requests.filter(
+      (url) => url.pathname === '/v1/balance_transactions',
+    );
+    expect(balanceRequests).toHaveLength(2);
+    expect(
+      balanceRequests.every(
+        (url) =>
+          url.searchParams.get('payout') === 'po_first' &&
+          !url.searchParams.has('created[gte]'),
+      ),
+    ).toBe(true);
+    assert.ok(directory);
+    await expect(access(directory)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('accepts version 1 mappings and exact payout IDs even if the deposit amount is wrong', async () => {
+    sdk.getTransactions.mockResolvedValue([
+      deposit({ amount: 14000, notes: 'Payout po_first', imported_payee: '' }),
+    ]);
+    const result = await audit(
+      {},
+      [],
+      payoutArgs.map((arg) => (arg === namedConfigPath ? configPath : arg)),
+    );
+    expect(result.code).toBe(2);
+    expect(result.report.payouts[0]).toMatchObject({
+      matchMethod: 'payout-id',
+      actualTransactionId: 'actual_deposit',
+      status: 'needs-review',
+    });
+    expect(result.report.payouts[0].issues.join(' ')).toMatch(/amount/i);
+  });
+
+  it('matches Stripe descriptions by amount and date when no reference is available', async () => {
+    sdk.getTransactions.mockResolvedValue([
+      deposit({
+        imported_payee: 'Direct Credit Trf Example Stripe',
+        date: '2026-01-08',
+      }),
+    ]);
+    const result = await audit();
+    expect(result.code).toBe(0);
+    expect(result.report.payouts[0].matchMethod).toBe('amount-date');
+  });
+
+  it.each([
+    ['missing', []],
+    ['non-Stripe deposit', [deposit({ imported_payee: 'Other donation' })]],
+    [
+      'out-of-window deposit',
+      [deposit({ imported_payee: 'Stripe', date: '2026-01-09' })],
+    ],
+    [
+      'different payout reference',
+      [deposit({ imported_payee: 'Stripe payout po_other' })],
+    ],
+    ['deleted deposit', [deposit({ tombstone: true })]],
+    ['duplicate deposits', [deposit(), deposit({ id: 'actual_duplicate' })]],
+  ])('does not validate a %s', async (_label, transactions) => {
+    sdk.getTransactions.mockResolvedValue(transactions);
+    const result = await audit();
+    expect(result.code).toBe(2);
+    expect(result.report.payouts[0].status).toBe('needs-review');
+  });
+
+  it('does not reuse one amount/date deposit for two payouts', async () => {
+    sdk.getTransactions.mockResolvedValue([
+      deposit({ imported_payee: 'Stripe' }),
+    ]);
+    const result = await audit({
+      payouts: [payout(), payout({ id: 'po_second', trace_id: null })],
+    });
+    expect(result.code).toBe(2);
+    expect(
+      result.report.payouts.every(
+        (item: { status: string }) => item.status === 'needs-review',
+      ),
+    ).toBe(true);
+  });
+
+  it('does not let an amount/date candidate steal a reference-confirmed deposit', async () => {
+    sdk.getTransactions.mockResolvedValue([deposit()]);
+    const result = await audit({
+      payouts: [payout({ id: 'po_second', trace_id: null }), payout()],
+    });
+    expect(result.code).toBe(2);
+    expect(result.report.payouts[0].status).toBe('needs-review');
+    expect(result.report.payouts[1].status).toBe('valid');
+  });
+
+  it('rejects conflicting payout and trace references', async () => {
+    sdk.getTransactions.mockResolvedValue([deposit({ notes: 'po_second' })]);
+    const result = await audit({
+      payouts: [payout(), payout({ id: 'po_second', trace_id: null })],
+    });
+    expect(result.code).toBe(2);
+    expect(
+      result.report.payouts.every(
+        (item: { status: string }) => item.status === 'needs-review',
+      ),
+    ).toBe(true);
+  });
+
+  it.each([
+    [
+      'wrong category',
+      deposit({
+        subtransactions: [
+          {
+            id: 'wrong',
+            account: 'stripe-account-id',
+            date: '2026-01-05',
+            amount: 14535,
+            category: 'membership-category-id',
+          },
+        ],
+      }),
+    ],
+    ['uncategorised', deposit({ is_parent: false, subtransactions: [] })],
+    [
+      'broken split total',
+      deposit({ subtransactions: deposit().subtransactions.slice(0, 2) }),
+    ],
+    [
+      'wrong fee',
+      deposit({
+        subtransactions: deposit().subtransactions.map((line) => ({
+          ...line,
+          amount: line.id === 'actual_fee' ? -400 : line.amount,
+        })),
+      }),
+    ],
+  ])('reports %s coding', async (_label, transaction) => {
+    sdk.getTransactions.mockResolvedValue([transaction]);
+    const result = await audit();
+    expect(result.code).toBe(2);
+    expect(result.report.payouts[0].actualTransactionId).toBe('actual_deposit');
+    expect(result.report.payouts[0].issues.length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['manual', { automatic: false }],
+    ['pending', { status: 'pending' }],
+    ['unreconciled', { reconciliation_status: 'in_progress' }],
+    ['different currency', { currency: 'usd' }],
+  ])(
+    'flags %s payouts as unverifiable without itemising them',
+    async (_label, overrides) => {
+      sdk.getTransactions.mockResolvedValue([deposit()]);
+      const result = await audit({ payouts: [payout(overrides)] });
+      expect(result.code).toBe(2);
+      expect(result.report.payouts[0].issues.length).toBeGreaterThan(0);
+      expect(
+        result.requests.some(
+          (url) => url.pathname === '/v1/balance_transactions',
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it('flags payouts whose itemised net does not equal the paid amount', async () => {
+    sdk.getTransactions.mockResolvedValue([deposit()]);
+    const result = await audit({
+      balances: [balance({ amount: 14900, net: 14435 })],
+    });
+    expect(result.code).toBe(2);
+    expect(result.report.payouts[0].issues.join(' ')).toMatch(/reconcile|net/i);
+  });
+
+  it('supports an explicit wider posting-date window', async () => {
+    sdk.getTransactions.mockResolvedValue([
+      deposit({ imported_payee: 'Stripe', date: '2026-01-09' }),
+    ]);
+    const result = await audit({}, ['--date-tolerance-days', '4']);
+    expect(result.code).toBe(0);
+  });
+
+  it('uses calendar days rather than time-of-day offsets for deposit matching', async () => {
+    sdk.getTransactions.mockResolvedValue([
+      deposit({ imported_payee: 'Stripe', date: '2026-01-02' }),
+    ]);
+    const result = await audit({
+      payouts: [payout({ arrival_date: 1767574800 })],
+    });
+    expect(result.code).toBe(0);
+  });
+
+  it('never compares foreign-currency ledger entries as budget-currency amounts', async () => {
+    sdk.getTransactions.mockResolvedValue([
+      deposit({
+        subtransactions: [
+          {
+            id: 'foreign_fee',
+            account: 'stripe-account-id',
+            date: '2026-01-05',
+            amount: 14535,
+            category: 'stripe-fees-category-id',
+          },
+        ],
+      }),
+    ]);
+    const result = await audit({
+      balances: [
+        balance({
+          type: 'stripe_fee',
+          source: null,
+          currency: 'usd',
+          amount: 14535,
+          fee: 0,
+          net: 14535,
+        }),
+      ],
+    });
+    expect(result.code).toBe(2);
+    expect(result.report.payouts[0].issues.join(' ')).toMatch(/currency/i);
+  });
+
+  it('finds Stripe-labelled transactions through the Actual payee name', async () => {
+    sdk.getTransactions.mockResolvedValue([
+      deposit({ imported_payee: '', payee: 'payee_stripe' }),
+    ]);
+    sdk.getPayees.mockResolvedValue([{ id: 'payee_stripe', name: 'Stripe' }]);
+    expect((await audit()).code).toBe(0);
+  });
+
+  it('prints no partial report when a later Stripe page fails', async () => {
+    const result = await audit({ laterPageFailure: true });
+    expect(result.code).toBe(1);
+    expect(stdout).toEqual([]);
+    expect(stderr.join(' ')).toMatch(/Stripe.*403/);
+  });
+
+  it('redacts Actual transaction-read errors and removes the private temporary budget', async () => {
+    sdk.getTransactions.mockRejectedValue(new Error('private account details'));
+    const result = await audit();
+    expect(result.code).toBe(1);
+    expect(stdout).toEqual([]);
+    expect(stderr.join(' ')).not.toContain('private account details');
+    assert.ok(directory);
+    await expect(access(directory)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.each([
+    ['--currency', 'ZZZ'],
+    ['--currency', 'MGA'],
+    ['--date-tolerance-days', '-1'],
+    ['--date-tolerance-days', '1.5'],
+    ['--date-tolerance-days', '9999999999999999999'],
+    ['--account', 'Another account'],
+  ])(
+    'rejects invalid payout arguments %s %s before network calls',
+    async (flag, value) => {
+      const argv =
+        flag === '--currency'
+          ? payoutArgs.filter(
+              (arg, index) =>
+                arg !== '--currency' && payoutArgs[index - 1] !== '--currency',
+            )
+          : payoutArgs;
+      const result = await audit({}, [flag, value], argv);
+      expect(result.code).toBe(1);
+      expect(result.requests).toEqual([]);
+      expect(directory).toBeUndefined();
+    },
+  );
 });
 
 afterEach(async () => {

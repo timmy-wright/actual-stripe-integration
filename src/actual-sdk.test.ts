@@ -4,8 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as api from '@actual-app/api';
 import { expect, it, vi } from 'vitest';
-import { validateActual } from './actual.js';
+import { readActualPayoutData, validateActual } from './actual.js';
 import { type IntegrationConfig } from './config.js';
+import { parseDateRange } from './dates.js';
+import { buildPayoutReport, collectPayouts } from './payouts.js';
+import { createPayoutFixture } from './test/payout-fixture.js';
 
 const fixture = vi.hoisted(
   (): {
@@ -78,6 +81,24 @@ it('validates a real SDK budget, including hidden/closed entities and deleted re
       });
       await api.deleteAccount(deletedAccountId);
       await api.deleteCategory(deletedCategoryId);
+      await api.addTransactions(
+        accountId,
+        [
+          {
+            date: '2026-01-05',
+            amount: 14535,
+            imported_payee: 'Direct Credit Stripe',
+            notes: 'po_first',
+            subtransactions: [
+              { amount: 15000, category: hiddenCategoryId },
+              { amount: -465, category: feesCategoryId },
+            ],
+          },
+          { date: '2026-01-08', amount: 100, notes: 'Inclusive boundary' },
+          { date: '2026-01-09', amount: 200, notes: 'Outside query' },
+        ],
+        { learnCategories: false, runTransfers: false },
+      );
     });
     fixture.budget = await api.exportBudget();
     await api.shutdown();
@@ -156,6 +177,49 @@ it('validates a real SDK budget, including hidden/closed entities and deleted re
       },
       issues: [],
     });
+    const payoutConfig = {
+      ...config,
+      products: {
+        prod_membership: hiddenCategoryId,
+        prod_conference: hiddenCategoryId,
+      },
+    };
+    const data = await readActualPayoutData(payoutConfig, connection, {
+      from: '2026-01-02',
+      to: '2026-01-08',
+    });
+    assert.ok(data.valid);
+    expect(data.transactions.map((transaction) => transaction.date)).toEqual([
+      '2026-01-08',
+      '2026-01-05',
+    ]);
+    const stripe = await createPayoutFixture();
+    try {
+      const range = parseDateRange('2026-01-01', '2026-02-01');
+      const batches = await collectPayouts(stripe.stripe, range, 'nzd');
+      const report = buildPayoutReport(
+        batches,
+        data,
+        payoutConfig,
+        range,
+        'nzd',
+        3,
+      );
+      expect(report.needsReview).toBe(false);
+      expect(report.payouts[0]).toMatchObject({
+        status: 'valid',
+        matchMethod: 'payout-id',
+        actualAmount: 14535,
+        actualCategories: [
+          { categoryId: feesCategoryId, amount: -465 },
+          { categoryId: hiddenCategoryId, amount: 15000 },
+        ].sort((left, right) =>
+          left.categoryId.localeCompare(right.categoryId),
+        ),
+      });
+    } finally {
+      await stripe.close();
+    }
     for (const directory of fixture.directories) {
       if (directory !== seedDirectory) {
         await expect(access(directory)).rejects.toMatchObject({

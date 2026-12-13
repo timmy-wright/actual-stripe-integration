@@ -1,0 +1,372 @@
+import type Stripe from 'stripe';
+import type { ActualPayoutData, ActualTransaction } from './actual.js';
+import type { IdConfig } from './config.js';
+import { type DateRange, parseDateRange } from './dates.js';
+import { buildPreview, type Movement, sumAmounts } from './preview.js';
+import { collectMovements } from './stripe.js';
+
+type PayoutBatch = {
+  payout: Stripe.Payout;
+  movements: Movement[];
+  issues: string[];
+};
+type CategoryTotal = { categoryId: string; amount: number };
+type MatchMethod = 'payout-id' | 'bank-reference' | 'amount-date';
+type Candidate = {
+  transaction: ActualTransaction;
+  references: Set<string>;
+  payoutIds: Set<string>;
+  text: string;
+};
+const day = 86400;
+
+export function readPayoutOptions(
+  currency: string | undefined,
+  tolerance: string | undefined,
+) {
+  const code = currency?.trim().toUpperCase();
+  if (!code || !Intl.supportedValuesOf('currency').includes(code)) {
+    throw new Error(
+      'Specify --currency using the Actual budget currency, for example NZD.',
+    );
+  }
+  if (
+    new Intl.NumberFormat('en', {
+      style: 'currency',
+      currency: code,
+    }).resolvedOptions().maximumFractionDigits !== 2
+  ) {
+    throw new Error(
+      'Payout validation currently requires a two-decimal budget currency, for example NZD.',
+    );
+  }
+  const dateToleranceDays = tolerance === undefined ? 3 : Number(tolerance);
+  if (
+    (tolerance !== undefined && !/^\d+$/.test(tolerance)) ||
+    !Number.isSafeInteger(dateToleranceDays) ||
+    dateToleranceDays < 0
+  ) {
+    throw new Error(
+      '--date-tolerance-days must be a nonnegative safe integer.',
+    );
+  }
+  return { currency: code.toLowerCase(), dateToleranceDays };
+}
+
+export function payoutSearchRange(range: DateRange, tolerance: number) {
+  function date(timestamp: number) {
+    const value = new Date(timestamp * 1000);
+    if (!Number.isFinite(value.getTime()))
+      throw new Error(
+        'Payout date search window is outside the supported calendar range.',
+      );
+    const result = value.toISOString().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(result))
+      throw new Error('Payout date search window must use four-digit years.');
+    return result;
+  }
+  return {
+    from: date(range.gte - tolerance * day),
+    // Actual's transaction query includes its end date.
+    to: date(range.lt - day + tolerance * day),
+  };
+}
+
+export async function collectPayouts(
+  stripe: Stripe,
+  range: DateRange,
+  currency: string,
+): Promise<PayoutBatch[]> {
+  const result: PayoutBatch[] = [];
+  const ids = new Set<string>();
+  for await (const payout of stripe.payouts.list({
+    arrival_date: { gte: range.gte, lt: range.lt },
+    limit: 100,
+  })) {
+    if (ids.has(payout.id))
+      throw new Error('Stripe returned a duplicate payout ID.');
+    ids.add(payout.id);
+    sumAmounts([payout.amount]);
+    const issues: string[] = [];
+    if (payout.amount <= 0)
+      issues.push('Nonpositive payout amount requires review.');
+    if (payout.status !== 'paid')
+      issues.push(`Payout is ${payout.status}, not paid.`);
+    if (!payout.automatic)
+      issues.push('Manual payouts cannot be itemised by Stripe.');
+    if (payout.reconciliation_status !== 'completed')
+      issues.push('Payout reconciliation is not completed.');
+    if (payout.currency !== currency)
+      issues.push(
+        `Payout currency ${payout.currency} differs from budget currency ${currency}; no FX conversion inferred.`,
+      );
+    const movements =
+      issues.length === 0
+        ? (await collectMovements(stripe, { payout: payout.id })).filter(
+            (movement) =>
+              !(
+                movement.type === 'payout' &&
+                (movement.sourceId === payout.id ||
+                  movement.id === payout.balance_transaction)
+              ),
+          )
+        : [];
+    result.push({ payout, movements, issues });
+  }
+  return result;
+}
+
+function containsReference(text: string, value: string) {
+  const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-z0-9_])${escaped}(?=$|[^a-z0-9_])`, 'i').test(
+    text,
+  );
+}
+
+function categoryTotals(
+  lines: { categoryId: string | null | undefined; amount: number }[],
+): CategoryTotal[] {
+  const totals = new Map<string, number>();
+  for (const line of lines) {
+    if (line.categoryId)
+      totals.set(
+        line.categoryId,
+        sumAmounts([totals.get(line.categoryId) ?? 0, line.amount]),
+      );
+  }
+  return [...totals]
+    .filter(([, amount]) => amount !== 0)
+    .map(([categoryId, amount]) => ({ categoryId, amount }))
+    .sort((left, right) => left.categoryId.localeCompare(right.categoryId));
+}
+
+function movementRange(movements: Movement[], range: DateRange): DateRange {
+  const first = movements.reduce(
+    (minimum, movement) => Math.min(minimum, movement.created),
+    range.gte,
+  );
+  const last = movements.reduce(
+    (maximum, movement) => Math.max(maximum, movement.created),
+    range.lt - 1,
+  );
+  return parseDateRange(
+    new Date(first * 1000).toISOString().slice(0, 10),
+    new Date((last + day) * 1000).toISOString().slice(0, 10),
+  );
+}
+
+function candidatesFor(
+  batch: PayoutBatch,
+  candidates: Candidate[],
+  currency: string,
+  tolerance: number,
+): { candidate: Candidate; method: MatchMethod }[] {
+  if (batch.payout.currency !== currency) return [];
+  const references = candidates.filter((candidate) =>
+    candidate.references.has(batch.payout.id),
+  );
+  if (references.length > 0) {
+    return references.map((candidate) => ({
+      candidate,
+      method: candidate.payoutIds.has(batch.payout.id)
+        ? 'payout-id'
+        : 'bank-reference',
+    }));
+  }
+  return candidates
+    .filter(
+      ({ transaction, references, text }) =>
+        references.size === 0 &&
+        /\bstripe\b/i.test(text) &&
+        transaction.amount === batch.payout.amount &&
+        Math.abs(
+          Date.parse(`${transaction.date}T00:00:00Z`) / 1000 -
+            Math.floor(batch.payout.arrival_date / day) * day,
+        ) <=
+          tolerance * day,
+    )
+    .map((candidate) => ({ candidate, method: 'amount-date' }));
+}
+
+export function buildPayoutReport(
+  batches: PayoutBatch[],
+  actual: Extract<ActualPayoutData, { valid: true }>,
+  config: IdConfig,
+  range: DateRange,
+  currency: string,
+  dateToleranceDays: number,
+) {
+  const payees = new Map(actual.payees.map((payee) => [payee.id, payee.name]));
+  const candidates: Candidate[] = actual.transactions
+    .filter(
+      (transaction) =>
+        transaction.account === config.actual.accountId &&
+        !transaction.is_child &&
+        !transaction.parent_id &&
+        !transaction.tombstone &&
+        !transaction._deleted &&
+        !transaction.starting_balance_flag,
+    )
+    .map((transaction) => {
+      const text = [
+        transaction.imported_id,
+        transaction.imported_payee,
+        transaction.notes,
+        transaction.payee ? payees.get(transaction.payee) : undefined,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const payoutIds = new Set(text.match(/\bpo_[a-zA-Z0-9_]+\b/g) ?? []);
+      const references = new Set(payoutIds);
+      for (const { payout } of batches) {
+        if (
+          payout.trace_id?.status === 'supported' &&
+          payout.trace_id.value &&
+          containsReference(text, payout.trace_id.value)
+        )
+          references.add(payout.id);
+      }
+      return { transaction, text, payoutIds, references };
+    });
+  const matches = batches.map((batch) =>
+    candidatesFor(batch, candidates, currency, dateToleranceDays),
+  );
+  const uses = new Map<string, number>();
+  for (const match of matches) {
+    for (const { candidate } of match)
+      uses.set(
+        candidate.transaction.id,
+        (uses.get(candidate.transaction.id) ?? 0) + 1,
+      );
+  }
+  const payouts = batches.map((batch, index) => {
+    const issues = [...batch.issues];
+    let expectedCategories: CategoryTotal[] = [];
+    const foreignMovements = batch.movements.some(
+      (movement) => movement.currency !== currency,
+    );
+    if (foreignMovements)
+      issues.push(
+        'Payout contains ledger entries in a different currency; no FX conversion inferred.',
+      );
+    const canAllocate = batch.issues.length === 0 && !foreignMovements;
+    if (canAllocate) {
+      const allocation = buildPreview(
+        batch.movements,
+        config,
+        movementRange(batch.movements, range),
+      );
+      for (const movement of allocation.movements)
+        issues.push(
+          ...movement.issues.map((issue) => `${movement.id}: ${issue}`),
+        );
+      if (allocation.needsReview && issues.length === 0)
+        issues.push('Stripe allocation requires review.');
+      if (
+        sumAmounts(batch.movements.map((movement) => movement.net)) !==
+        batch.payout.amount
+      )
+        issues.push(
+          'Itemised Stripe net does not reconcile to the payout amount.',
+        );
+      const entries = allocation.movements.flatMap(
+        (movement) => movement.entries,
+      );
+      if (entries.some((entry) => !entry.categoryId))
+        issues.push('Stripe contains activity without a verifiable category.');
+      expectedCategories = categoryTotals(entries);
+    }
+    const choices = matches[index] ?? [];
+    const selected = choices.length === 1 ? choices[0] : undefined;
+    const transaction = selected?.candidate.transaction;
+    let actualCategories: CategoryTotal[] = [];
+    if (!transaction) {
+      issues.push(
+        choices.length === 0
+          ? 'No matching Actual deposit found in the searched date range.'
+          : 'Multiple Actual deposits match this payout.',
+      );
+    } else {
+      if (
+        selected.candidate.references.size > 1 ||
+        uses.get(transaction.id) !== 1
+      )
+        issues.push(
+          'Conflicting or ambiguous payout references; an Actual deposit cannot satisfy multiple payouts.',
+        );
+      if (transaction.amount !== batch.payout.amount)
+        issues.push(
+          `Deposit amount differs: expected ${batch.payout.amount}, actual ${transaction.amount}.`,
+        );
+      const lines = transaction.is_parent
+        ? (transaction.subtransactions ??
+          actual.transactions.filter(
+            (child) =>
+              child.parent_id === transaction.id &&
+              !child.tombstone &&
+              !child._deleted,
+          ))
+        : [transaction];
+      if (sumAmounts(lines.map((line) => line.amount)) !== transaction.amount)
+        issues.push('Actual split total does not equal the deposit amount.');
+      if (transaction.transfer_id || lines.some((line) => line.transfer_id))
+        issues.push(
+          'Deposit is coded as a transfer rather than categorised income and fees.',
+        );
+      if (lines.some((line) => !line.category || line.is_parent))
+        issues.push(
+          'Actual deposit contains uncategorised or invalid split lines.',
+        );
+      actualCategories = categoryTotals(
+        lines.map((line) => ({
+          categoryId: line.category,
+          amount: line.amount,
+        })),
+      );
+      if (
+        canAllocate &&
+        JSON.stringify(expectedCategories) !== JSON.stringify(actualCategories)
+      )
+        issues.push(
+          'Actual category totals differ from the expected Stripe allocation.',
+        );
+    }
+    return {
+      payoutId: batch.payout.id,
+      arrivalDate: new Date(batch.payout.arrival_date * 1000)
+        .toISOString()
+        .slice(0, 10),
+      currency: batch.payout.currency,
+      payoutStatus: batch.payout.status,
+      status: issues.length === 0 ? 'valid' : 'needs-review',
+      matchMethod: selected?.method ?? null,
+      candidateTransactionIds: choices.map(
+        ({ candidate }) => candidate.transaction.id,
+      ),
+      actualTransactionId: transaction?.id ?? null,
+      expectedAmount: batch.payout.amount,
+      actualAmount: transaction?.amount ?? null,
+      expectedCategories,
+      actualCategories,
+      issues,
+    };
+  });
+  return {
+    mode: 'validate-payouts',
+    accountId: config.actual.accountId,
+    currency,
+    range: {
+      from: range.from,
+      to: range.to,
+      timeZone: 'UTC',
+      endExclusive: true,
+    },
+    actualSearchRange: {
+      ...payoutSearchRange(range, dateToleranceDays),
+      endInclusive: true,
+    },
+    dateToleranceDays,
+    needsReview: payouts.some((payout) => payout.status !== 'valid'),
+    payouts,
+  };
+}

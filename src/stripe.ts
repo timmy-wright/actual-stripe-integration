@@ -192,7 +192,7 @@ async function readPurchase(
 
 export async function collectMovements(
   stripe: Stripe,
-  range: DateRange,
+  selection: DateRange | { payout: string },
 ): Promise<Movement[]> {
   const movements: Movement[] = [];
   const purchases = new Map<string, Promise<Purchase>>();
@@ -206,7 +206,9 @@ export async function collectMovements(
   };
 
   for await (const balance of stripe.balanceTransactions.list({
-    created: { gte: range.gte, lt: range.lt },
+    ...('payout' in selection
+      ? { payout: selection.payout }
+      : { created: { gte: selection.gte, lt: selection.lt } }),
     limit: 100,
   })) {
     const sourceId = objectId(balance.source);
