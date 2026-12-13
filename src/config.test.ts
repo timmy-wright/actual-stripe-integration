@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { loadConfig, parseConfig } from './config.js';
+import { getProductMappings, loadConfig, parseConfig } from './config.js';
 
 const validConfig = `
 version: 1
@@ -29,6 +29,120 @@ products:
 `;
 
 describe('configuration', () => {
+  describe('version 3', () => {
+    const source = `
+version: 3
+actual:
+  accountName: Stripe
+  feesCategory:
+    actual-category-id: fees
+stripe:
+  products:
+    Membership:
+      actual-group: Income
+      actual-category-name: Membership
+  integrations:
+    arbitrary-label:
+      applicationId: ca_example
+      eventIdMetadataKey: event_code
+      events:
+        event-example:
+          actual-category-id: conference
+`;
+    it('loads nested Stripe products and generic application/metadata mappings', () => {
+      expect(parseConfig(source)).toMatchObject({
+        version: 3,
+        stripe: {
+          products: {
+            Membership: {
+              'actual-group': 'Income',
+              'actual-category-name': 'Membership',
+            },
+          },
+          integrations: {
+            'arbitrary-label': {
+              applicationId: 'ca_example',
+              eventIdMetadataKey: 'event_code',
+              events: {
+                'event-example': { 'actual-category-id': 'conference' },
+              },
+            },
+          },
+        },
+      });
+    });
+
+    it('supports integration-only configuration with arbitrary property-name labels and event IDs', () => {
+      const input = source
+        .replace(/ {2}products:[\s\S]*? {2}integrations:/, '  integrations:')
+        .replace('arbitrary-label:', '__proto__:')
+        .replace('event-example:', '__proto__:');
+      const config = parseConfig(input);
+      if (config.version !== 3) throw new Error('Expected version 3');
+      expect(Object.keys(config.stripe.integrations ?? {})).toEqual([
+        '__proto__',
+      ]);
+      expect(
+        Object.keys(config.stripe.integrations?.['__proto__']?.events ?? {}),
+      ).toEqual(['__proto__']);
+    });
+
+    it('supports native product-only configuration', () => {
+      expect(
+        parseConfig(source.replace(/ {2}integrations:[\s\S]*/, '')),
+      ).toMatchObject({ version: 3 });
+    });
+
+    it.each([
+      [
+        'missing metadata field',
+        source.replace('      eventIdMetadataKey: event_code\n', ''),
+      ],
+      [
+        'blank application',
+        source.replace('applicationId: ca_example', 'applicationId: " "'),
+      ],
+      [
+        'blank event ID',
+        source.replace('        event-example:', '        "":'),
+      ],
+      [
+        'empty event mappings',
+        source.replace(/ {6}events:[\s\S]*/, '      events: {}'),
+      ],
+      ['no mappings', source.replace(/stripe:[\s\S]*/, 'stripe: {}')],
+      [
+        'legacy root products',
+        source.replace('stripe:\n  products:', 'products:'),
+      ],
+      [
+        'unknown integration option',
+        source.replace('applicationId:', 'application-id:'),
+      ],
+      [
+        'invalid category selector',
+        source.replace(
+          '          actual-category-id: conference',
+          '          actual-category-name: Conference',
+        ),
+      ],
+    ])('rejects %s', (_label, input) => {
+      expect(() => parseConfig(input)).toThrow(/configuration/i);
+    });
+
+    it('rejects overlapping rules regardless of their descriptive labels', () => {
+      expect(() =>
+        parseConfig(`${source}    another-label:
+      applicationId: ca_example
+      eventIdMetadataKey: event_code
+      events:
+        event-example:
+          actual-category-id: other-category
+`),
+      ).toThrow(/overlap|ambiguous/i);
+    });
+  });
+
   it('loads product mappings and trims identifiers', () => {
     expect(
       parseConfig(validConfig.replace('stripe-account-id', '"  account-id  "')),
@@ -75,8 +189,11 @@ describe('configuration', () => {
       const config = parseConfig(
         nameConfig.replace('  Membership:', '  __proto__:'),
       );
-      expect(Object.keys(config.products)).toEqual(['__proto__', 'Conference']);
-      expect(config.products['__proto__']).toEqual({
+      expect(Object.keys(getProductMappings(config))).toEqual([
+        '__proto__',
+        'Conference',
+      ]);
+      expect(getProductMappings(config)['__proto__']).toEqual({
         'actual-group': 'Income',
         'actual-category-name': 'Membership',
       });
@@ -104,12 +221,14 @@ describe('configuration', () => {
 
     it('allows an explicit category ID alongside group and category names', () => {
       expect(
-        parseConfig(
-          nameConfig.replace(
-            'actual-category-name: Membership',
-            'actual-category-name: Membership\n    actual-category-id: membership-category-id',
+        getProductMappings(
+          parseConfig(
+            nameConfig.replace(
+              'actual-category-name: Membership',
+              'actual-category-name: Membership\n    actual-category-id: membership-category-id',
+            ),
           ),
-        ).products.Membership,
+        ).Membership,
       ).toEqual({
         'actual-group': 'Income',
         'actual-category-name': 'Membership',
@@ -190,8 +309,8 @@ describe('configuration', () => {
       new URL('../config.example.yaml', import.meta.url),
     );
     const config = await loadConfig(path);
-    expect(config.version).toBe(2);
-    expect(config.products).toEqual({
+    expect(config.version).toBe(3);
+    expect(getProductMappings(config)).toEqual({
       Membership: {
         'actual-group': 'Income',
         'actual-category-name': 'Membership',

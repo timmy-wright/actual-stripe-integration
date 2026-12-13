@@ -3,11 +3,17 @@ import { parseArgs } from 'node:util';
 import Stripe from 'stripe';
 import {
   type ActualValidationResult,
+  type ResolvedActualConfig,
   readActualConnection,
   readActualPayoutData,
   validateActual,
 } from './actual.js';
-import { type IntegrationConfig, loadConfig } from './config.js';
+import {
+  type IntegrationConfig,
+  type ResolvedConfig,
+  getProductMappings,
+  loadConfig,
+} from './config.js';
 import { parseDateRange } from './dates.js';
 import { prepareConfig } from './prepare-config.js';
 import { buildPreview } from './preview.js';
@@ -35,11 +41,11 @@ const help = `Usage:
 validate: Checks YAML mappings offline, without credentials.
 validate-actual: Resolves account/category names or IDs against the Actual budget.
 prepare-config: Creates YAML keyed by Stripe product names with placeholder Actual names.
-preview: Reads Stripe and prints a JSON report; version 2 also resolves Actual names.
+preview: Reads Stripe and prints a JSON report; versions 2 and 3 also resolve Actual names.
 validate-payouts: Checks bank deposits and category splits against Stripe payouts, using the configured Actual account.
 prepare-config, preview, and validate-payouts require STRIPE_SECRET_KEY.
 Dates are UTC: --from is inclusive and --to is exclusive.
-validate-actual, validate-payouts, and version 2 preview require ACTUAL_SERVER_URL, ACTUAL_PASSWORD, and ACTUAL_SYNC_ID.
+validate-actual, validate-payouts, and version 2/3 preview require ACTUAL_SERVER_URL, ACTUAL_PASSWORD, and ACTUAL_SYNC_ID.
 validate-payouts selects by payout arrival date and requires a two-decimal budget currency (such as NZD).
 Encrypted budgets also require ACTUAL_ENCRYPTION_PASSWORD.
 Exit codes: 0 = success, 1 = error, 2 = report needs review.
@@ -74,6 +80,19 @@ function assertActualValid(
         .join('\n')}`,
     );
   }
+}
+
+async function resolveStripeMapping(
+  stripe: Stripe,
+  config: ResolvedActualConfig,
+): Promise<ResolvedConfig> {
+  if (config.version === 1) return config;
+  return resolveStripeProducts(
+    config,
+    Object.keys(config.products).length > 0
+      ? await listStripeProducts(stripe)
+      : [],
+  );
 }
 
 export async function runCli(args: string[]): Promise<number> {
@@ -164,8 +183,16 @@ export async function runCli(args: string[]): Promise<number> {
         );
         return 0;
       }
+      let mappings = `${Object.keys(getProductMappings(config)).length} product mappings`;
+      if (config.version === 3) {
+        const events = Object.values(config.stripe.integrations ?? {}).reduce(
+          (count, rule) => count + Object.keys(rule.events).length,
+          0,
+        );
+        mappings += `, ${events} integration event mappings`;
+      }
       console.log(
-        `Configuration valid: ${Object.keys(config.products).length} product mappings. Offline validation only; no connections or budget changes made.`,
+        `Configuration valid: ${mappings}. Offline validation only; no connections or budget changes made.`,
       );
       return 0;
     }
@@ -193,14 +220,13 @@ export async function runCli(args: string[]): Promise<number> {
         searchRange,
       );
       assertActualValid(actual);
-      const resolved =
-        actual.config.version === 2
-          ? resolveStripeProducts(
-              actual.config,
-              await listStripeProducts(stripe),
-            )
-          : actual.config;
-      const batches = await collectPayouts(stripe, range, settings.currency);
+      const resolved = await resolveStripeMapping(stripe, actual.config);
+      const batches = await collectPayouts(
+        stripe,
+        range,
+        settings.currency,
+        resolved.integrations,
+      );
       const report = buildPayoutReport(
         batches,
         actual,
@@ -214,12 +240,13 @@ export async function runCli(args: string[]): Promise<number> {
     }
     const stripe = stripeClientFromEnvironment();
     const actual =
-      config.version === 2 ? await resolveActualMapping(config) : config;
-    const resolved =
-      actual.version === 2
-        ? resolveStripeProducts(actual, await listStripeProducts(stripe))
-        : actual;
-    const movements = await collectMovements(stripe, range);
+      config.version !== 1 ? await resolveActualMapping(config) : config;
+    const resolved = await resolveStripeMapping(stripe, actual);
+    const movements = await collectMovements(
+      stripe,
+      range,
+      resolved.integrations,
+    );
     const report = buildPreview(movements, resolved, range);
     console.log(JSON.stringify(report, null, 2));
     return report.needsReview ? 2 : 0;

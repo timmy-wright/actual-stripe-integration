@@ -24,7 +24,7 @@ export async function prepareConfig(
   }
 
   const document = new Document({
-    version: 2,
+    version: 3,
     actual: {
       accountName: 'replace-with-actual-account-name',
       feesCategory: {
@@ -32,20 +32,22 @@ export async function prepareConfig(
         'actual-category-name': 'replace-with-actual-fees-category-name',
       },
     },
-    products: Object.fromEntries(
-      [...byName.keys()].map((name) => [
-        name,
-        {
-          'actual-group': 'replace-with-actual-group-name',
-          'actual-category-name': 'replace-with-actual-category-name',
-        },
-      ]),
-    ),
+    stripe: {
+      products: Object.fromEntries(
+        [...byName.keys()].map((name) => [
+          name,
+          {
+            'actual-group': 'replace-with-actual-group-name',
+            'actual-category-name': 'replace-with-actual-category-name',
+          },
+        ]),
+      ),
+    },
   });
   document.commentBefore =
     ' Generated from Stripe. Replace all placeholder Actual names before use.';
   for (const [name, matches] of byName) {
-    const category = document.getIn(['products', name], true);
+    const category = document.getIn(['stripe', 'products', name], true);
     if (!isMap(category)) {
       throw new Error(
         `Cannot generate mapping for Stripe product ${JSON.stringify(name)}.`,

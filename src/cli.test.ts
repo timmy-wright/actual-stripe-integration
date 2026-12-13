@@ -238,10 +238,15 @@ describe('CLI', () => {
         server.stripe,
       );
       expect(await runCli(['prepare-config', '--output', output])).toBe(0);
-      expect(parseConfig(await readFile(output, 'utf8')).products).toEqual({
-        Membership: {
-          'actual-group': 'replace-with-actual-group-name',
-          'actual-category-name': 'replace-with-actual-category-name',
+      expect(parseConfig(await readFile(output, 'utf8'))).toMatchObject({
+        version: 3,
+        stripe: {
+          products: {
+            Membership: {
+              'actual-group': 'replace-with-actual-group-name',
+              'actual-category-name': 'replace-with-actual-category-name',
+            },
+          },
         },
       });
       expect(stdout.join(' ')).toContain(output);

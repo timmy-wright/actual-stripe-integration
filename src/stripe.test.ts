@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { parseDateRange } from './dates.js';
 import { collectMovements } from './stripe.js';
+import type { ResolvedIntegrationRules } from './config.js';
+import { buildPreview } from './preview.js';
+import { createPayoutFixture } from './test/payout-fixture.js';
 import {
   balance,
   chargeFixture,
@@ -11,6 +14,199 @@ import {
 
 const range = parseDateRange('2026-01-01', '2026-02-01');
 const cleanups: (() => Promise<void>)[] = [];
+
+describe('application metadata allocation', () => {
+  const rules = {
+    'arbitrary-label': {
+      applicationId: 'ca_example',
+      eventIdMetadataKey: 'event_code',
+      events: {
+        'event-example': 'conference-category-id',
+        'another-event': 'other-category-id',
+      },
+    },
+  };
+  async function purchase(
+    options: Parameters<typeof createPayoutFixture>[0] = {},
+    mappings: ResolvedIntegrationRules = rules,
+  ) {
+    const server = await createPayoutFixture({
+      noCheckout: true,
+      charge: {
+        application: 'ca_example',
+        metadata: { event_code: 'event-example' },
+      },
+      ...options,
+    });
+    cleanups.push(server.close);
+    const movements = await collectMovements(
+      server.stripe,
+      { payout: 'po_first' },
+      mappings,
+    );
+    return { purchase: movements[0]?.purchase, requests: server.requests };
+  }
+
+  it('uses application ID and a configurable metadata key without interpreting the rule label', async () => {
+    const result = await purchase();
+    expect(result.purchase).toMatchObject({
+      issues: [],
+      lines: [
+        {
+          productId: null,
+          amount: 15000,
+          currency: 'nzd',
+          integration: {
+            applicationId: 'ca_example',
+            eventIdMetadataKey: 'event_code',
+            eventId: 'event-example',
+            categoryId: 'conference-category-id',
+          },
+        },
+      ],
+    });
+  });
+
+  it('reads event identifiers from PaymentIntent metadata when absent from the charge', async () => {
+    const result = await purchase({
+      charge: { application: 'ca_example', metadata: {} },
+      intentMetadata: { event_code: 'event-example' },
+    });
+    expect(result.purchase?.lines[0]?.integration?.categoryId).toBe(
+      'conference-category-id',
+    );
+  });
+
+  it.each([-15000, -1000])(
+    'allocates an integration refund of %i from its original payment',
+    async (amount) => {
+      const server = await createPayoutFixture({
+        noCheckout: true,
+        charge: {
+          application: 'ca_example',
+          metadata: { event_code: 'event-example' },
+        },
+        balances: [
+          balance({
+            id: 'txn_refund',
+            type: 'refund',
+            source: 're_payment',
+            amount,
+            fee: 0,
+            net: amount,
+          }),
+        ],
+      });
+      cleanups.push(server.close);
+      const report = buildPreview(
+        await collectMovements(server.stripe, range, rules),
+        {
+          version: 1,
+          actual: {
+            accountId: 'bank-account-id',
+            feesCategoryId: 'fees-category-id',
+          },
+          products: {},
+        },
+        range,
+      );
+      expect(report).toMatchObject({
+        needsReview: false,
+        movements: [
+          {
+            entries: [
+              { kind: 'refund', categoryId: 'conference-category-id', amount },
+            ],
+          },
+        ],
+      });
+    },
+  );
+
+  it.each([
+    [
+      'unknown application',
+      {
+        charge: {
+          application: 'ca_unrelated',
+          metadata: { event_code: 'event-example' },
+        },
+      },
+    ],
+    [
+      'unknown event',
+      {
+        charge: {
+          application: 'ca_example',
+          metadata: { event_code: 'unmapped' },
+        },
+      },
+    ],
+    [
+      'unmapped prototype property',
+      {
+        charge: {
+          application: 'ca_example',
+          metadata: { event_code: 'toString' },
+        },
+      },
+    ],
+    ['missing event', { charge: { application: 'ca_example', metadata: {} } }],
+    [
+      'conflicting event metadata',
+      { intentMetadata: { event_code: 'another-event' } },
+    ],
+    ['conflicting applications', { intentApplication: 'ca_unrelated' }],
+    [
+      'ambiguous Checkout links',
+      { noCheckout: false, checkoutSessionCount: 2 },
+    ],
+  ])('does not guess for %s', async (_label, options) => {
+    const result = await purchase(options);
+    expect(result.purchase?.lines).toEqual([]);
+    expect(result.purchase?.issues.length).toBeGreaterThan(0);
+  });
+
+  it('rejects multiple matching rules even when their metadata keys differ', async () => {
+    const result = await purchase(
+      {
+        intentMetadata: {
+          event_code: 'event-example',
+          other_key: 'another-event',
+        },
+      },
+      {
+        ...rules,
+        'another-label': {
+          applicationId: 'ca_example',
+          eventIdMetadataKey: 'other_key',
+          events: { 'another-event': 'conference-category-id' },
+        },
+      },
+    );
+    expect(result.purchase?.lines).toEqual([]);
+    expect(result.purchase?.issues.join(' ')).toMatch(/ambiguous|multiple/i);
+  });
+
+  it('keeps native Checkout allocation instead of replacing its product lines', async () => {
+    const result = await purchase({ noCheckout: false });
+    expect(result.purchase?.lines.map((line) => line.productId)).toEqual([
+      'prod_membership',
+      'prod_conference',
+    ]);
+    expect(
+      result.requests.some((url) =>
+        url.pathname.startsWith('/v1/payment_intents/'),
+      ),
+    ).toBe(false);
+  });
+
+  it('does not hide PaymentIntent permission failures behind a metadata fallback', async () => {
+    await expect(
+      purchase({ paymentIntentFailure: true }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+  });
+});
 
 afterEach(async () => {
   await Promise.all(cleanups.splice(0).map((close) => close()));

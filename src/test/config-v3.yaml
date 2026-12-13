@@ -1,0 +1,22 @@
+version: 3
+actual:
+  accountName: Stripe
+  feesCategory:
+    actual-group: Bank Charges
+    actual-category-name: Stripe Fees
+stripe:
+  products:
+    Membership:
+      actual-group: Income
+      actual-category-name: Membership
+    Conference:
+      actual-group: Income
+      actual-category-name: Conference
+  integrations:
+    arbitrary-label:
+      applicationId: ca_example
+      eventIdMetadataKey: event_code
+      events:
+        event-example:
+          actual-group: Income
+          actual-category-name: Conference

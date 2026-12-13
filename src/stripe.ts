@@ -1,9 +1,10 @@
 import Stripe from 'stripe';
 import type { ResolvedNameConfig } from './actual.js';
-import type { IdConfig } from './config.js';
+import type { ResolvedConfig, ResolvedIntegrationRules } from './config.js';
 import { type DateRange } from './dates.js';
 import {
   type Movement,
+  type IntegrationAllocation,
   type ProductLine,
   type Purchase,
   sumAmounts,
@@ -37,14 +38,14 @@ export async function listStripeProducts(
 export function resolveStripeProducts(
   config: ResolvedNameConfig,
   products: StripeProduct[],
-): IdConfig {
+): ResolvedConfig {
   const mappings = new Map<string, string>();
   const issues: string[] = [];
   for (const [name, category] of Object.entries(config.products)) {
     const matches = products.filter((product) => product.name === name);
     if (matches.length === 0) {
       issues.push(
-        `products[${JSON.stringify(name)}]: Stripe product name not found.`,
+        `${config.version === 3 ? 'stripe.' : ''}products[${JSON.stringify(name)}]: Stripe product name not found.`,
       );
     }
     for (const product of matches) mappings.set(product.id, category);
@@ -55,6 +56,7 @@ export function resolveStripeProducts(
     version: 1,
     actual: config.actual,
     products: Object.fromEntries(mappings),
+    ...(config.integrations ? { integrations: config.integrations } : {}),
   };
 }
 
@@ -115,9 +117,96 @@ async function invoicePurchase(
   return purchase;
 }
 
+async function integrationPurchase(
+  stripe: Stripe,
+  charge: Stripe.Charge,
+  paymentIntentId: string,
+  purchase: Purchase,
+  rules: ResolvedIntegrationRules,
+): Promise<Purchase> {
+  const chargeApplication = objectId(charge.application);
+  if (
+    chargeApplication &&
+    !Object.values(rules).some(
+      (rule) => rule.applicationId === chargeApplication,
+    )
+  ) {
+    purchase.issues.push(
+      'No configured integration matches the payment application.',
+    );
+    return purchase;
+  }
+  const intent = await stripe.paymentIntents.retrieve(paymentIntentId);
+  const intentApplication = objectId(intent.application);
+  if (
+    chargeApplication &&
+    intentApplication &&
+    chargeApplication !== intentApplication
+  ) {
+    purchase.issues.push(
+      'Charge and PaymentIntent have conflicting applications.',
+    );
+    return purchase;
+  }
+  const applicationId = intentApplication ?? chargeApplication;
+  const matches: IntegrationAllocation[] = [];
+  function metadataValue(metadata: Stripe.Metadata | null, key: string) {
+    const value =
+      metadata && Object.hasOwn(metadata, key) ? metadata[key] : undefined;
+    return typeof value === 'string' ? value : undefined;
+  }
+  for (const rule of Object.values(rules)) {
+    if (rule.applicationId !== applicationId) continue;
+    const key = rule.eventIdMetadataKey;
+    const chargeEvent = metadataValue(charge.metadata, key);
+    const intentEvent = metadataValue(intent.metadata, key);
+    if (
+      chargeEvent !== undefined &&
+      intentEvent !== undefined &&
+      chargeEvent !== intentEvent
+    ) {
+      purchase.issues.push(
+        'Charge and PaymentIntent have conflicting integration event metadata.',
+      );
+      return purchase;
+    }
+    const eventId = intentEvent ?? chargeEvent;
+    const categoryId =
+      eventId !== undefined && Object.hasOwn(rule.events, eventId)
+        ? rule.events[eventId]
+        : undefined;
+    if (eventId !== undefined && categoryId !== undefined) {
+      matches.push({
+        applicationId: rule.applicationId,
+        eventIdMetadataKey: key,
+        eventId,
+        categoryId,
+      });
+    }
+  }
+  const match = matches[0];
+  if (matches.length !== 1 || !match) {
+    purchase.issues.push(
+      matches.length === 0
+        ? 'No configured integration event matches the payment metadata.'
+        : 'Multiple integration event mappings match the payment; allocation is ambiguous.',
+    );
+    return purchase;
+  }
+  purchase.lines.push({
+    id: charge.id,
+    productId: null,
+    amount: purchase.amount,
+    currency: purchase.currency,
+    integration: match,
+  });
+  return purchase;
+}
+
 async function readPurchase(
   stripe: Stripe,
   chargeId: string,
+  integrations: ResolvedIntegrationRules,
 ): Promise<Purchase> {
   const charge = await stripe.charges.retrieve(chargeId);
   const purchase: Purchase = {
@@ -161,6 +250,15 @@ async function readPurchase(
     sessions.push(session);
   }
   const session = sessions[0];
+  if (sessions.length === 0 && Object.keys(integrations).length > 0) {
+    return integrationPurchase(
+      stripe,
+      charge,
+      paymentIntentId,
+      purchase,
+      integrations,
+    );
+  }
   if (!session || sessions.length !== 1) {
     purchase.issues.push(
       'Payment has no unique Checkout Session or invoice product allocation.',
@@ -193,13 +291,14 @@ async function readPurchase(
 export async function collectMovements(
   stripe: Stripe,
   selection: DateRange | { payout: string },
+  integrations: ResolvedIntegrationRules = {},
 ): Promise<Movement[]> {
   const movements: Movement[] = [];
   const purchases = new Map<string, Promise<Purchase>>();
   const getPurchase = (id: string) => {
     let purchase = purchases.get(id);
     if (!purchase) {
-      purchase = readPurchase(stripe, id);
+      purchase = readPurchase(stripe, id, integrations);
       purchases.set(id, purchase);
     }
     return purchase;

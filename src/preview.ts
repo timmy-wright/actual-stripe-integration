@@ -1,11 +1,19 @@
 import { type IdConfig } from './config.js';
 import { type DateRange } from './dates.js';
 
+export type IntegrationAllocation = {
+  applicationId: string;
+  eventIdMetadataKey: string;
+  eventId: string;
+  categoryId: string;
+};
+
 export type ProductLine = {
   id: string;
   productId: string | null;
   amount: number;
   currency: string;
+  integration?: IntegrationAllocation;
 };
 
 export type Purchase = {
@@ -37,6 +45,7 @@ type Entry = {
   lineId: string | null;
   kind: 'income' | 'refund' | 'fee' | 'transfer' | 'unresolved';
   amount: number;
+  integration?: Omit<IntegrationAllocation, 'categoryId'>;
 };
 
 type PreviewMovement = Omit<Movement, 'purchase'> & {
@@ -96,6 +105,15 @@ function allocate(movement: Movement, config: IdConfig): PreviewMovement {
       lineId: line?.id ?? null,
       kind,
       amount,
+      ...(line?.integration
+        ? {
+            integration: {
+              applicationId: line.integration.applicationId,
+              eventIdMetadataKey: line.integration.eventIdMetadataKey,
+              eventId: line.integration.eventId,
+            },
+          }
+        : {}),
     });
   };
   const unresolved = (reason: string) => {
@@ -128,8 +146,10 @@ function allocate(movement: Movement, config: IdConfig): PreviewMovement {
     } else {
       sumAmounts([purchase.amount]);
       const lineTotal = sumAmounts(purchase.lines.map((line) => line.amount));
-      const categories = purchase.lines.map((line) =>
-        line.productId ? config.products[line.productId] : undefined,
+      const categories = purchase.lines.map(
+        (line) =>
+          line.integration?.categoryId ??
+          (line.productId ? config.products[line.productId] : undefined),
       );
       if (purchase.issues.length > 0) {
         unresolved(purchase.issues.join('; '));

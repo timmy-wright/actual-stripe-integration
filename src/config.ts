@@ -37,34 +37,105 @@ const categoryReference = z
         value['actual-category-name'] !== undefined),
     'Specify actual-category-id or both actual-group and actual-category-name.',
   );
+function namedRecord<T extends z.ZodType>(value: T) {
+  // Map validation preserves names such as "__proto__".
+  return z
+    .preprocess(
+      (input) =>
+        input !== null && typeof input === 'object' && !Array.isArray(input)
+          ? new Map(Object.entries(input))
+          : input,
+      z.map(name, value),
+    )
+    .transform((entries) => Object.fromEntries(entries));
+}
+const namedCategories = namedRecord(categoryReference);
+const namedActual = z.strictObject({
+  accountName: name,
+  feesCategory: categoryReference,
+});
 const nameConfigSchema = z.strictObject({
   version: z.literal(2),
-  actual: z.strictObject({
-    accountName: name,
-    feesCategory: categoryReference,
-  }),
-  // Map validation preserves product names such as "__proto__".
-  products: z
-    .preprocess(
-      (value) =>
-        value !== null && typeof value === 'object' && !Array.isArray(value)
-          ? new Map(Object.entries(value))
-          : value,
-      z
-        .map(name, categoryReference)
-        .min(1, 'Expected at least one product mapping'),
-    )
-    .transform((products) => Object.fromEntries(products)),
+  actual: namedActual,
+  products: namedCategories.refine(
+    (products) => Object.keys(products).length > 0,
+    'Expected at least one product mapping',
+  ),
 });
+const integrationRule = z.strictObject({
+  applicationId: identifier,
+  eventIdMetadataKey: name,
+  events: namedCategories.refine(
+    (events) => Object.keys(events).length > 0,
+    'Expected at least one event mapping',
+  ),
+});
+const version3Schema = z
+  .strictObject({
+    version: z.literal(3),
+    actual: namedActual,
+    stripe: z
+      .strictObject({
+        products: namedCategories.optional(),
+        integrations: namedRecord(integrationRule).optional(),
+      })
+      .refine(
+        (stripe) =>
+          Object.keys(stripe.products ?? {}).length > 0 ||
+          Object.keys(stripe.integrations ?? {}).length > 0,
+        'Expected at least one product or integration event mapping',
+      ),
+  })
+  .superRefine((config, context) => {
+    const seen = new Set<string>();
+    for (const [label, rule] of Object.entries(
+      config.stripe.integrations ?? {},
+    )) {
+      for (const eventId of Object.keys(rule.events)) {
+        const key = JSON.stringify([
+          rule.applicationId,
+          rule.eventIdMetadataKey,
+          eventId,
+        ]);
+        if (seen.has(key))
+          context.addIssue({
+            code: 'custom',
+            path: ['stripe', 'integrations', label, 'events', eventId],
+            message:
+              'Integration event mappings overlap; labels must not affect matching.',
+          });
+        seen.add(key);
+      }
+    }
+  });
 const configSchema = z.discriminatedUnion('version', [
   idConfigSchema,
   nameConfigSchema,
+  version3Schema,
 ]);
 
 export type IdConfig = z.infer<typeof idConfigSchema>;
 export type NameConfig = z.infer<typeof nameConfigSchema>;
+export type Version3Config = z.infer<typeof version3Schema>;
 export type CategoryReference = z.infer<typeof categoryReference>;
 export type IntegrationConfig = z.infer<typeof configSchema>;
+export type ResolvedIntegrationRules = Record<
+  string,
+  {
+    applicationId: string;
+    eventIdMetadataKey: string;
+    events: Record<string, string>;
+  }
+>;
+export type ResolvedConfig = IdConfig & {
+  integrations?: ResolvedIntegrationRules;
+};
+
+export function getProductMappings(config: IntegrationConfig) {
+  return config.version === 3
+    ? (config.stripe.products ?? {})
+    : config.products;
+}
 
 export function parseConfig(source: string): IntegrationConfig {
   const lineCounter = new LineCounter();

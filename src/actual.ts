@@ -10,6 +10,8 @@ import {
   type CategoryReference,
   type IdConfig,
   type IntegrationConfig,
+  type ResolvedConfig,
+  type ResolvedIntegrationRules,
 } from './config.js';
 
 export type ActualConnection = {
@@ -27,11 +29,12 @@ export type ActualValidationIssue = {
 };
 
 export type ResolvedNameConfig = {
-  version: 2;
+  version: 2 | 3;
   actual: IdConfig['actual'];
   products: Record<string, string>;
+  integrations?: ResolvedIntegrationRules;
 };
-export type ResolvedActualConfig = IdConfig | ResolvedNameConfig;
+export type ResolvedActualConfig = ResolvedConfig | ResolvedNameConfig;
 export type ActualValidationResult =
   | { valid: true; config: ResolvedActualConfig; issues: [] }
   | { valid: false; issues: ActualValidationIssue[] };
@@ -127,12 +130,30 @@ function resolveReferences(
   }
   const fees = categoryFor(config.actual.feesCategory, 'actual.feesCategory');
   const products = new Map<string, string>();
-  for (const [product, reference] of Object.entries(config.products)) {
+  const productReferences =
+    config.version === 3 ? (config.stripe.products ?? {}) : config.products;
+  for (const [product, reference] of Object.entries(productReferences)) {
     const category = categoryFor(
       reference,
-      `products[${JSON.stringify(product)}]`,
+      `${config.version === 3 ? 'stripe.' : ''}products[${JSON.stringify(product)}]`,
     );
     if (category) products.set(product, category.id);
+  }
+  const integrations = new Map<string, ResolvedIntegrationRules[string]>();
+  if (config.version === 3) {
+    for (const [label, rule] of Object.entries(
+      config.stripe.integrations ?? {},
+    )) {
+      const events = new Map<string, string>();
+      for (const [eventId, reference] of Object.entries(rule.events)) {
+        const category = categoryFor(
+          reference,
+          `stripe.integrations[${JSON.stringify(label)}].events[${JSON.stringify(eventId)}]`,
+        );
+        if (category) events.set(eventId, category.id);
+      }
+      integrations.set(label, { ...rule, events: Object.fromEntries(events) });
+    }
   }
   if (issues.length > 0) return { valid: false, issues };
   if (!account || !fees) {
@@ -143,9 +164,12 @@ function resolveReferences(
   return {
     valid: true,
     config: {
-      version: 2,
+      version: config.version,
       actual: { accountId: account.id, feesCategoryId: fees.id },
       products: Object.fromEntries(products),
+      ...(config.version === 3
+        ? { integrations: Object.fromEntries(integrations) }
+        : {}),
     },
     issues: [],
   };
@@ -238,7 +262,7 @@ export type ActualPayoutData =
 async function readReferences(api: ActualSdk, config: IntegrationConfig) {
   const accounts = await api.getAccounts();
   const categories = await api.getCategories();
-  const groups = config.version === 2 ? await api.getCategoryGroups() : [];
+  const groups = config.version !== 1 ? await api.getCategoryGroups() : [];
   return resolveReferences(config, accounts, categories, groups);
 }
 

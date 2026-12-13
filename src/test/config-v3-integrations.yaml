@@ -1,0 +1,13 @@
+version: 3
+actual:
+  accountName: Stripe
+  feesCategory:
+    actual-category-id: stripe-fees-category-id
+stripe:
+  integrations:
+    another-label:
+      applicationId: ca_example
+      eventIdMetadataKey: event_code
+      events:
+        event-example:
+          actual-category-id: conference-category-id

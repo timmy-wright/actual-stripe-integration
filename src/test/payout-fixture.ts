@@ -28,6 +28,15 @@ export async function createPayoutFixture(
     payouts?: ReturnType<typeof payout>[];
     balances?: ReturnType<typeof balance>[];
     laterPageFailure?: boolean;
+    noCheckout?: boolean;
+    checkoutSessionCount?: number;
+    charge?: Partial<typeof chargeFixture> & {
+      application?: string;
+      metadata?: Record<string, string>;
+    };
+    intentMetadata?: Record<string, string>;
+    intentApplication?: string;
+    paymentIntentFailure?: boolean;
   } = {},
 ) {
   return createStripeFixture((url) => {
@@ -87,20 +96,54 @@ export async function createPayoutFixture(
               ),
         };
       case '/v1/charges/ch_payment':
-        return { body: chargeFixture };
+        return { body: { ...chargeFixture, ...options.charge } };
+      case '/v1/refunds/re_payment':
+        return {
+          body: { id: 're_payment', object: 'refund', charge: 'ch_payment' },
+        };
+      case '/v1/payment_intents/pi_payment':
+        return options.paymentIntentFailure
+          ? {
+              status: 403,
+              body: {
+                error: {
+                  type: 'invalid_request_error',
+                  message: 'Fixture permission denied',
+                },
+              },
+            }
+          : {
+              body: {
+                id: 'pi_payment',
+                object: 'payment_intent',
+                status: 'succeeded',
+                amount: 15000,
+                currency: 'nzd',
+                application:
+                  options.intentApplication ??
+                  options.charge?.application ??
+                  null,
+                metadata: options.intentMetadata ?? {},
+              },
+            };
       case '/v1/invoice_payments':
         return { body: page([], url.pathname) };
       case '/v1/checkout/sessions':
         return {
           body: page(
-            [
+            Array.from(
               {
-                id: 'cs_payment',
+                length: options.noCheckout
+                  ? 0
+                  : (options.checkoutSessionCount ?? 1),
+              },
+              (_, index) => ({
+                id: index === 0 ? 'cs_payment' : `cs_other_${index}`,
                 payment_status: 'paid',
                 amount_total: 15000,
                 currency: 'nzd',
-              },
-            ],
+              }),
+            ),
             url.pathname,
           ),
         };

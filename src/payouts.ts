@@ -1,6 +1,6 @@
 import type Stripe from 'stripe';
 import type { ActualPayoutData, ActualTransaction } from './actual.js';
-import type { IdConfig } from './config.js';
+import type { IdConfig, ResolvedIntegrationRules } from './config.js';
 import { type DateRange, parseDateRange } from './dates.js';
 import { buildPreview, type Movement, sumAmounts } from './preview.js';
 import { collectMovements } from './stripe.js';
@@ -76,6 +76,7 @@ export async function collectPayouts(
   stripe: Stripe,
   range: DateRange,
   currency: string,
+  integrations?: ResolvedIntegrationRules,
 ): Promise<PayoutBatch[]> {
   const result: PayoutBatch[] = [];
   const ids = new Set<string>();
@@ -102,7 +103,9 @@ export async function collectPayouts(
       );
     const movements =
       issues.length === 0
-        ? (await collectMovements(stripe, { payout: payout.id })).filter(
+        ? (
+            await collectMovements(stripe, { payout: payout.id }, integrations)
+          ).filter(
             (movement) =>
               !(
                 movement.type === 'payout' &&
@@ -242,6 +245,7 @@ export function buildPayoutReport(
   const payouts = batches.map((batch, index) => {
     const issues = [...batch.issues];
     let expectedCategories: CategoryTotal[] = [];
+    let allocationComplete = false;
     const foreignMovements = batch.movements.some(
       (movement) => movement.currency !== currency,
     );
@@ -275,6 +279,7 @@ export function buildPayoutReport(
       if (entries.some((entry) => !entry.categoryId))
         issues.push('Stripe contains activity without a verifiable category.');
       expectedCategories = categoryTotals(entries);
+      allocationComplete = issues.length === 0;
     }
     const choices = matches[index] ?? [];
     const selected = choices.length === 1 ? choices[0] : undefined;
@@ -324,7 +329,7 @@ export function buildPayoutReport(
         })),
       );
       if (
-        canAllocate &&
+        allocationComplete &&
         JSON.stringify(expectedCategories) !== JSON.stringify(actualCategories)
       )
         issues.push(
@@ -347,6 +352,7 @@ export function buildPayoutReport(
       expectedAmount: batch.payout.amount,
       actualAmount: transaction?.amount ?? null,
       expectedCategories,
+      allocationComplete,
       actualCategories,
       issues,
     };

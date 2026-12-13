@@ -1,10 +1,10 @@
 # Actual Stripe Integration
 
 Read-only TypeScript CLI for previewing Stripe activity as categorised Actual
-Budget entries. Receipts are mapped by Stripe product name or ID; recorded Stripe
-fees are shown separately.
+Budget entries. Receipts are mapped by Stripe product or configured application
+and event metadata; recorded Stripe fees are shown separately.
 
-**No command imports transactions.** `validate-actual`, `validate-payouts`, and version 2 `preview`
+**No command imports transactions.** `validate-actual`, `validate-payouts`, and version 2/3 `preview`
 read Actual accounts, category groups, and categories. The preview is a
 review report, not an import-ready Actual API payload.
 
@@ -24,23 +24,33 @@ npm run dev -- validate --config config.yaml
 Use your exact Stripe product names and Actual account, group, and category names:
 
 ```yaml
-version: 2
+version: 3
 actual:
   accountName: Stripe
   feesCategory:
     actual-group: Bank Charges
     actual-category-name: Stripe Fees
-products:
-  Membership:
-    actual-group: Income
-    actual-category-name: Membership
-  Conference:
-    actual-category-id: your-actual-category-id
+stripe:
+  products:
+    Membership:
+      actual-group: Income
+      actual-category-name: Membership
+    Conference:
+      actual-category-id: your-actual-category-id
+  integrations:
+    humanitix:
+      applicationId: ca_replace_with_application_id
+      eventIdMetadataKey: event_id
+      events:
+        replace-with-event-id:
+          actual-group: Income
+          actual-category-name: Conference
 ```
 
-Version 2 `products` keys are exact, case-sensitive **Stripe product names**.
+Version 3 `stripe.products` keys are exact, case-sensitive **Stripe product names**.
 Each category selector uses `actual-group` plus `actual-category-name`, or an
-`actual-category-id`. The same selector format applies to `actual.feesCategory`.
+`actual-category-id`. The same selector format applies to integration events and
+`actual.feesCategory`.
 If an ID is supplied, it takes precedence over names; a missing ID is an error,
 not a reason to fall back to names.
 
@@ -49,12 +59,30 @@ names, or category names within one group are errors. Names are not trimmed.
 All Stripe product IDs sharing a configured name receive the same mapping,
 including archived products. Renaming a Stripe product requires updating the
 configuration; deleted products cannot be resolved through the catalogue.
-At least one product mapping is required.
+Product-only, integration-only, and combined configurations are supported.
+At least one product or integration event mapping is required.
+
+Integration labels such as `humanitix` are descriptive only. Matching uses the
+Stripe application ID and the exact event value under `eventIdMetadataKey` in
+Charge or PaymentIntent metadata. Replace the example application and event IDs
+with values inspected in your Stripe account. No Humanitix-specific API or logic
+is used.
+
+Native invoice or Checkout line allocation takes precedence. Only payments
+without either association can use an integration mapping, which assigns the
+**whole payment** to its event category. Conflicting application IDs or metadata,
+unknown events, and multiple matching rules require review rather than guessing.
+Duplicate application/key/event rules are rejected during config validation;
+rules with different metadata keys can still be ambiguous for a given payment.
+Mixed-category tickets within one event and external order API lookups are not
+supported.
 
 `validate` checks YAML syntax, duplicate keys, required fields, nonempty names
 or IDs, and unexpected fields. It does **not** check either service.
 
-Existing version 1 ID-based configurations still work unchanged:
+Existing version 2 configurations still work unchanged: they retain
+`actual.accountName`, name-based category selectors, and root-level `products`.
+Version 1 ID-based configurations also remain supported:
 
 ```yaml
 version: 1
@@ -82,9 +110,11 @@ environment and run:
 npm run dev -- prepare-config
 ```
 
-This creates version 2 `config.yaml` with one mapping per distinct Stripe product
+This creates version 3 `config.yaml` with one mapping under `stripe.products` per distinct Stripe product
 name, including archived products. Stripe IDs appear as YAML comments; archived
 products are marked. Stripe does not return deleted products.
+Add `stripe.integrations` manually when needed; generation does not discover
+applications or events.
 
 Replace **all placeholder Actual names**: the Stripe account name, fees group
 and category names, and each product's group and category names. You can instead
@@ -125,8 +155,8 @@ Set these values in `.env` or your environment:
 The desktop app normally serves its local server on port **5007**; standalone
 servers normally use **5006**. Use the URL of your running server.
 
-The command resolves version 2 account and group-qualified category names, or
-checks version 1 IDs, including every product mapping and the fees category.
+The command resolves version 2/3 account and group-qualified category names, or
+checks version 1 IDs, including every product, integration event, and fees category.
 It reports missing or ambiguous references with their config locations and
 returns exit code `1`. Connection, authentication, download, and
 cleanup failures also return `1`; successful validation returns `0`.
@@ -137,9 +167,9 @@ income/expense suitability, account currency, or Stripe data. `STRIPE_SECRET_KEY
 is not required. The existing `validate` command remains offline.
 
 The official Actual SDK downloads a local budget copy into a private temporary
-directory, including decrypted data for encrypted budgets. Both this command
-and version 2 preview shut
-down the SDK and removes that directory after success or a handled failure.
+directory, including decrypted data for encrypted budgets. These commands and
+version 2/3 preview shut down the SDK and remove that directory after success or
+a handled failure.
 Abrupt process termination can leave a temporary copy. No transaction, account,
 or category mutation methods are called.
 
@@ -155,14 +185,15 @@ node --env-file=.env dist/cli.js validate-payouts \
 ```
 
 The receiving bank account is the **Actual account in your config**:
-`actual.accountName` in version 2, or `actual.accountId` in version 1. There is
-no separate account argument. Product and fees category mappings use that same
+`actual.accountName` in version 2/3, or `actual.accountId` in version 1. There is
+no separate account argument. Product, integration, and fees category mappings use that same
 configuration. Use a config pointing to the receiving bank account, not a
 separate Stripe clearing account.
 
 Set `STRIPE_SECRET_KEY` and the Actual connection variables above. The Stripe
 key needs **Payouts read permission**, the preview permissions below, and Products
-read permission for version 2.
+read permission when the config contains product-name mappings. Integration-only
+configs do not list Stripe products.
 
 Dates select payouts by **expected arrival date**, not payment creation date.
 As with preview, the UTC start is inclusive and the end exclusive. The command
@@ -174,7 +205,7 @@ The command downloads a private temporary Actual budget copy and checks:
 
 - The deposit amount equals the payout, and its split lines sum to the deposit.
 - Amounts assigned to each Actual category equal the allocation of Stripe
-  products, refunds, and recorded fees. Multiple lines in one category are
+  products, integration events, refunds, and recorded fees. Multiple lines in one category are
   summed; their ordering does not matter.
 - The itemised Stripe net equals the payout amount. Unknown products, ambiguous
   refunds, unsupported activity, and currency mismatches require review.
@@ -208,6 +239,9 @@ not silently skipped or marked correct.
 The command prints one JSON report with payout and matched Actual transaction
 IDs, candidate IDs, matching methods, expected and actual category totals,
 amounts, and issues. Amounts are integer hundredths of the indicated currency.
+`allocationComplete` indicates whether the Stripe allocation is fully resolved
+and reconciled. When false, expected category totals may be partial, and Actual
+category totals are not reported as incorrect on that incomplete basis.
 Exit codes are `0` when all selected payouts pass, `2` when any require review,
 and `1` for invalid input or an operational failure. An empty payout list is
 reported explicitly as `payouts: []`. No partial report is printed on an API
@@ -224,7 +258,7 @@ npm run build
 cp .env.example .env
 ```
 
-Set `STRIPE_SECRET_KEY` in `.env`. For version 2, also set the Actual connection
+Set `STRIPE_SECRET_KEY` in `.env`. For versions 2 and 3, also set the Actual connection
 values listed above, then run:
 
 ```sh
@@ -244,8 +278,10 @@ during January, funds becoming available, or payouts arriving in your bank.
 
 Prefer a restricted Stripe API key with read-only access to the resources used:
 balance transactions, charges, refunds, invoice payments, invoices and invoice
-lines, and Checkout Sessions and line items. Version 2 also needs Products read
-permission to resolve names to IDs. Configured product names absent from the
+lines, and Checkout Sessions and line items. Configured integration mappings
+also require **PaymentIntents read permission** for metadata fallback.
+Versions 2 and 3 need Products read permission when product-name mappings are
+configured. Configured product names absent from the
 catalogue abort the preview. The Stripe SDK performs only GET requests.
 Permission, authentication, and network failures abort the preview; they never
 become an empty successful result. Stripe requests use API version
@@ -266,6 +302,9 @@ The CLI prints a single JSON document after collection succeeds. Amounts are
 Each proposed component has a stable ID, Actual account/category IDs, an amount,
 and applicable product/line IDs. Component kinds are `income`, `refund`, `fee`,
 `transfer`, and `unresolved`. Unresolved components have no category.
+Integration-allocated income and full refund components also include the
+matched application ID, metadata key, and event ID, not arbitrary customer
+metadata. Renaming a config's integration label does not change component IDs.
 
 For each currency, `gross` is the sum of ledger `amount` values, `fees` is the sum
 of their embedded `fee` fields, and `ledgerNet` is the sum of Stripe's `net`
@@ -301,10 +340,10 @@ Exit codes:
 - Processing fees use recorded balance amounts, never advertised percentages.
   Pending funds are flagged for review. Payouts and payout reversals are
   transfers, not income; their destination Actual bank account is not mapped yet.
-- Unknown products, direct PaymentIntents without catalogue-backed invoice or
-  Checkout lines, unsupported activity (including disputes), and currency or
-  amount mismatches are preserved as unresolved. No exchange rate, metadata,
-  product-name, or refund-item allocation is guessed.
+- Unknown products, payments without native lines or a unique configured
+  integration match, unsupported activity (including disputes), and currency or
+  amount mismatches are preserved as unresolved. No exchange rate, unconfigured
+  metadata, product-name, or refund-item allocation is guessed.
 - Each currency is reconciled separately. This checks period movements against
   their proposed components, **not** opening/closing Stripe balances or the
   correctness of your category mappings.
@@ -318,7 +357,7 @@ protect any output you choose to redirect to a file.
 ## Credentials
 
 `prepare-config`, `preview`, and `validate-payouts` use `STRIPE_SECRET_KEY`.
-`validate-actual`, `validate-payouts`, and version 2 `preview` use the Actual
+`validate-actual`, `validate-payouts`, and version 2/3 `preview` use the Actual
 connection settings listed above.
 Offline `validate` needs no credentials. Keep secrets out of YAML and
 source control; `.env` files are gitignored except for `.env.example`.

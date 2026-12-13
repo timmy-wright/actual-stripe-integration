@@ -35,6 +35,12 @@ const configPath = fileURLToPath(
 const namedConfigPath = fileURLToPath(
   new URL('./test/config-v2.yaml', import.meta.url),
 );
+const integrationConfigPath = fileURLToPath(
+  new URL('./test/config-v3.yaml', import.meta.url),
+);
+const integrationOnlyConfigPath = fileURLToPath(
+  new URL('./test/config-v3-integrations.yaml', import.meta.url),
+);
 const args = ['validate-actual', '--config', configPath];
 const connection = {
   serverURL: 'https://actual.example.test',
@@ -203,6 +209,152 @@ describe('payout validation CLI', () => {
       await server.close();
     }
   }
+
+  it('resolves version 3 integration payments into the configured Actual category', async () => {
+    sdk.getTransactions.mockResolvedValue([
+      deposit({
+        subtransactions: [
+          {
+            id: 'event',
+            account: 'stripe-account-id',
+            date: '2026-01-05',
+            amount: 15000,
+            category: 'conference-category-id',
+          },
+          {
+            id: 'fee',
+            account: 'stripe-account-id',
+            date: '2026-01-05',
+            amount: -465,
+            category: 'stripe-fees-category-id',
+          },
+        ],
+      }),
+    ]);
+    const result = await audit(
+      {
+        noCheckout: true,
+        charge: {
+          application: 'ca_example',
+          metadata: { event_code: 'event-example' },
+        },
+        intentMetadata: { event_code: 'event-example' },
+      },
+      [],
+      payoutArgs.map((arg) =>
+        arg === namedConfigPath ? integrationConfigPath : arg,
+      ),
+    );
+    expect(result.code, stderr.join('\n')).toBe(0);
+    expect(result.report.payouts[0]).toMatchObject({
+      status: 'valid',
+      allocationComplete: true,
+      expectedCategories: [
+        { categoryId: 'conference-category-id', amount: 15000 },
+        { categoryId: 'stripe-fees-category-id', amount: -465 },
+      ],
+    });
+  });
+
+  it('does not need Stripe product read permission for integration-only configurations', async () => {
+    const result = await audit(
+      { noCheckout: true },
+      [],
+      payoutArgs.map((arg) =>
+        arg === namedConfigPath ? integrationOnlyConfigPath : arg,
+      ),
+    );
+    expect(result.code).toBe(2);
+    expect(result.report.payouts[0]).toMatchObject({
+      allocationComplete: false,
+    });
+    expect(result.report.payouts[0].issues.join(' ')).not.toContain(
+      'Actual category totals differ',
+    );
+    expect(result.requests.some((url) => url.pathname === '/v1/products')).toBe(
+      false,
+    );
+  });
+
+  it('validates version 3 integration categories against Actual without Stripe credentials', async () => {
+    expect(
+      await runCli(['validate-actual', '--config', integrationOnlyConfigPath]),
+    ).toBe(0);
+    expect(stderr).toEqual([]);
+  });
+
+  it('validates an integration-only config offline and reports its event mappings', async () => {
+    expect(
+      await runCli(['validate', '--config', integrationOnlyConfigPath]),
+    ).toBe(0);
+    expect(stdout.join(' ')).toContain(
+      '0 product mappings, 1 integration event mappings',
+    );
+    expect(directory).toBeUndefined();
+  });
+
+  it('previews integration payments without requiring a Stripe product catalogue', async () => {
+    const server = await createPayoutFixture({
+      noCheckout: true,
+      charge: {
+        application: 'ca_example',
+        metadata: { event_code: 'event-example' },
+      },
+    });
+    try {
+      vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_fixture_only');
+      vi.spyOn(stripeAdapter, 'createStripeClient').mockReturnValue(
+        server.stripe,
+      );
+      expect(
+        await runCli([
+          'preview',
+          '--config',
+          integrationOnlyConfigPath,
+          '--from',
+          '2025-12-01',
+          '--to',
+          '2026-02-01',
+        ]),
+      ).toBe(0);
+      expect(JSON.parse(stdout[0] ?? '')).toMatchObject({
+        needsReview: false,
+        movements: [
+          {
+            entries: [
+              {
+                categoryId: 'conference-category-id',
+                productId: null,
+                amount: 15000,
+                integration: {
+                  applicationId: 'ca_example',
+                  eventIdMetadataKey: 'event_code',
+                  eventId: 'event-example',
+                },
+              },
+              { categoryId: 'stripe-fees-category-id', amount: -465 },
+            ],
+          },
+          {},
+        ],
+      });
+      expect(
+        server.requests.some((url) => url.pathname === '/v1/products'),
+      ).toBe(false);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('reports the nested config location of a missing integration category', async () => {
+    sdk.getCategories.mockResolvedValue([]);
+    expect(
+      await runCli(['validate-actual', '--config', integrationOnlyConfigPath]),
+    ).toBe(1);
+    expect(stderr.join(' ')).toContain(
+      'stripe.integrations["another-label"].events["event-example"].actual-category-id',
+    );
+  });
 
   it('audits payouts against the configured Actual account, including old purchases and paginated Stripe results', async () => {
     sdk.getTransactions.mockResolvedValue([deposit()]);

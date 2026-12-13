@@ -2,7 +2,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { parseConfig } from './config.js';
+import { getProductMappings, parseConfig } from './config.js';
 import { prepareConfig } from './prepare-config.js';
 import { createStripeFixture, page } from './test/stripe-fixture.js';
 
@@ -65,7 +65,7 @@ describe('prepare-config', () => {
     expect(await prepareConfig(server.stripe, output.path)).toBe(2);
     const yaml = await readFile(output.path, 'utf8');
     expect(parseConfig(yaml)).toEqual({
-      version: 2,
+      version: 3,
       actual: {
         accountName: 'replace-with-actual-account-name',
         feesCategory: {
@@ -73,14 +73,16 @@ describe('prepare-config', () => {
           'actual-category-name': 'replace-with-actual-fees-category-name',
         },
       },
-      products: {
-        'Conference\nversion: 999\nproducts: {}': {
-          'actual-group': 'replace-with-actual-group-name',
-          'actual-category-name': 'replace-with-actual-category-name',
-        },
-        'Annual membership': {
-          'actual-group': 'replace-with-actual-group-name',
-          'actual-category-name': 'replace-with-actual-category-name',
+      stripe: {
+        products: {
+          'Conference\nversion: 999\nproducts: {}': {
+            'actual-group': 'replace-with-actual-group-name',
+            'actual-category-name': 'replace-with-actual-category-name',
+          },
+          'Annual membership': {
+            'actual-group': 'replace-with-actual-group-name',
+            'actual-category-name': 'replace-with-actual-category-name',
+          },
         },
       },
     });
@@ -120,7 +122,9 @@ describe('prepare-config', () => {
     }));
     expect(await prepareConfig(server.stripe, output.path)).toBe(1);
     const yaml = await readFile(output.path, 'utf8');
-    expect(Object.keys(parseConfig(yaml).products)).toEqual(['Membership']);
+    expect(Object.keys(getProductMappings(parseConfig(yaml)))).toEqual([
+      'Membership',
+    ]);
     expect(yaml).toContain('prod_old');
     expect(yaml).toContain('prod_new');
     expect(yaml).toContain('(archived)');
