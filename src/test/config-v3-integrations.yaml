@@ -7,9 +7,12 @@ stripe:
   integrations:
     another-label:
       applicationId: ca_example
-      eventIdMetadataKey: event_code
       events:
-        - pattern: 'event-*'
+        - matchOn:
+            - keys: [event_code]
+              pattern: 'event-*'
           actual-category-id: conference-category-id
-        - pattern: event-example
+        - matchOn:
+            - keys: [event_code]
+              pattern: event-example
           actual-category-id: membership-category-id

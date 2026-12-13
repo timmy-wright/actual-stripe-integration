@@ -15,8 +15,9 @@ stripe:
   integrations:
     arbitrary-label:
       applicationId: ca_example
-      eventIdMetadataKey: event_code
       events:
-        - pattern: event-example
+        - matchOn:
+            - keys: [event_code]
+              pattern: event-example
           actual-group: Income
           actual-category-name: Conference

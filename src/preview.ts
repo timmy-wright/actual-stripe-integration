@@ -3,8 +3,7 @@ import { type DateRange } from './dates.js';
 
 export type IntegrationAllocation = {
   applicationId: string;
-  eventIdMetadataKey: string;
-  eventId: string;
+  matchedOn: { key: string; value: string }[];
   categoryId: string;
 };
 
@@ -118,8 +117,7 @@ function allocate(movement: Movement, config: IdConfig): PreviewMovement {
         ? {
             integration: {
               applicationId: line.integration.applicationId,
-              eventIdMetadataKey: line.integration.eventIdMetadataKey,
-              eventId: line.integration.eventId,
+              matchedOn: line.integration.matchedOn,
             },
           }
         : {}),

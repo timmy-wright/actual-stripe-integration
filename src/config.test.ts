@@ -30,6 +30,37 @@ products:
 
 describe('configuration', () => {
   describe('version 3', () => {
+    it('loads exact metadata alias lists with AND conditions', () => {
+      const config = parseConfig(`
+version: 3
+actual:
+  accountName: Stripe
+  feesCategory:
+    actual-category-id: fees
+stripe:
+  integrations:
+    app:
+      applicationId: ca_example
+      events:
+        - matchOn:
+            - keys: [event_id, eventId]
+              pattern: " Conference-* "
+            - keys: [from_app]
+              pattern: vendor
+          actual-category-id: conference
+`);
+      if (config.version !== 3) throw new Error('Expected version 3');
+      expect(config.stripe.integrations?.app?.events).toEqual([
+        {
+          matchOn: [
+            { keys: ['event_id', 'eventId'], pattern: ' Conference-* ' },
+            { keys: ['from_app'], pattern: 'vendor' },
+          ],
+          'actual-category-id': 'conference',
+        },
+      ]);
+    });
+
     const source = `
 version: 3
 actual:
@@ -44,9 +75,10 @@ stripe:
   integrations:
     arbitrary-label:
       applicationId: ca_example
-      eventIdMetadataKey: event_code
       events:
-        - pattern: event-example
+        - matchOn:
+            - keys: [event_code]
+              pattern: event-example
           actual-category-id: conference
 `;
     it('loads nested Stripe products and generic application/metadata mappings', () => {
@@ -62,10 +94,9 @@ stripe:
           integrations: {
             'arbitrary-label': {
               applicationId: 'ca_example',
-              eventIdMetadataKey: 'event_code',
               events: [
                 {
-                  pattern: 'event-example',
+                  matchOn: [{ keys: ['event_code'], pattern: 'event-example' }],
                   'actual-category-id': 'conference',
                 },
               ],
@@ -87,7 +118,7 @@ stripe:
       ]);
       expect(
         config.stripe.integrations?.['__proto__']?.events.map(
-          (event) => event.pattern,
+          (event) => event.matchOn[0]?.pattern,
         ),
       ).toEqual(['__proto__']);
     });
@@ -100,8 +131,37 @@ stripe:
 
     it.each([
       [
-        'missing metadata field',
-        source.replace('      eventIdMetadataKey: event_code\n', ''),
+        'missing metadata keys',
+        source.replace(
+          '            - keys: [event_code]\n              pattern:',
+          '            - pattern:',
+        ),
+      ],
+      ['empty metadata keys', source.replace('keys: [event_code]', 'keys: []')],
+      [
+        'empty match conditions',
+        source.replace(
+          /- matchOn:[\s\S]*?pattern: event-example/,
+          '- matchOn: []',
+        ),
+      ],
+      [
+        'blank metadata key',
+        source.replace('keys: [event_code]', 'keys: [" "]'),
+      ],
+      [
+        'old metadata selector',
+        source.replace(
+          'applicationId: ca_example',
+          'applicationId: ca_example\n      eventIdMetadataKey: event_code',
+        ),
+      ],
+      [
+        'old top-level event pattern',
+        source.replace(
+          /- matchOn:[\s\S]*?pattern: event-example/,
+          '- pattern: event-example',
+        ),
       ],
       [
         'blank application',
@@ -117,7 +177,10 @@ stripe:
       ],
       [
         'old event object format',
-        source.replace('- pattern: event-example', 'event-example:'),
+        source.replace(
+          /- matchOn:[\s\S]*?pattern: event-example/,
+          'event-example:',
+        ),
       ],
       ['no mappings', source.replace(/stripe:[\s\S]*/, 'stripe: {}')],
       [
@@ -140,12 +203,21 @@ stripe:
     });
 
     it('rejects overlapping rules regardless of their descriptive labels', () => {
+      const input = source
+        .replace('keys: [event_code]', 'keys: [event_code, eventCode]')
+        .replace(
+          '              pattern: event-example',
+          '              pattern: event-example\n            - keys: [from_app, fromApp]\n              pattern: vendor',
+        );
       expect(() =>
-        parseConfig(`${source}    another-label:
+        parseConfig(`${input}    another-label:
       applicationId: ca_example
-      eventIdMetadataKey: event_code
       events:
-        - pattern: event-example
+        - matchOn:
+            - keys: [fromApp, from_app]
+              pattern: vendor
+            - keys: [eventCode, event_code]
+              pattern: event-example
           actual-category-id: other-category
 `),
       ).toThrow(/overlap|ambiguous/i);
@@ -154,20 +226,35 @@ stripe:
     it('preserves pattern order including numeric-looking event identifiers', () => {
       const config = parseConfig(
         source.replace(
-          '        - pattern: event-example\n          actual-category-id: conference',
-          `        - pattern: "20"
+          '        - matchOn:\n            - keys: [event_code]\n              pattern: event-example\n          actual-category-id: conference',
+          `        - matchOn:
+            - keys: [event_code]
+              pattern: "20"
           actual-category-id: first
-        - pattern: "3"
+        - matchOn:
+            - keys: [event_code]
+              pattern: "3"
           actual-category-id: second
-        - pattern: "*"
+        - matchOn:
+            - keys: [event_code]
+              pattern: "*"
           actual-category-id: fallback`,
         ),
       );
       if (config.version !== 3) throw new Error('Expected version 3');
       expect(config.stripe.integrations?.['arbitrary-label']?.events).toEqual([
-        { pattern: '20', 'actual-category-id': 'first' },
-        { pattern: '3', 'actual-category-id': 'second' },
-        { pattern: '*', 'actual-category-id': 'fallback' },
+        {
+          matchOn: [{ keys: ['event_code'], pattern: '20' }],
+          'actual-category-id': 'first',
+        },
+        {
+          matchOn: [{ keys: ['event_code'], pattern: '3' }],
+          'actual-category-id': 'second',
+        },
+        {
+          matchOn: [{ keys: ['event_code'], pattern: '*' }],
+          'actual-category-id': 'fallback',
+        },
       ]);
     });
   });

@@ -154,7 +154,7 @@ function resolveReferences(
           `stripe.integrations[${JSON.stringify(label)}].events[${index}]`,
         );
         if (category)
-          events.push({ pattern: reference.pattern, categoryId: category.id });
+          events.push({ matchOn: reference.matchOn, categoryId: category.id });
       }
       integrations.set(label, { ...rule, events });
     }

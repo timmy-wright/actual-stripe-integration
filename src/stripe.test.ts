@@ -20,10 +20,15 @@ describe('application metadata allocation', () => {
   const rules = {
     'arbitrary-label': {
       applicationId: 'ca_example',
-      eventIdMetadataKey: 'event_code',
       events: [
-        { pattern: 'event-example', categoryId: 'conference-category-id' },
-        { pattern: 'another-event', categoryId: 'other-category-id' },
+        {
+          matchOn: [{ keys: ['event_code'], pattern: 'event-example' }],
+          categoryId: 'conference-category-id',
+        },
+        {
+          matchOn: [{ keys: ['event_code'], pattern: 'another-event' }],
+          categoryId: 'other-category-id',
+        },
       ],
     },
   };
@@ -48,6 +53,230 @@ describe('application metadata allocation', () => {
     return { purchase: movements[0]?.purchase, requests: server.requests };
   }
 
+  it.each([
+    [
+      'snake-case keys',
+      { event_id: 'conference-2026', from_app: 'vendor' },
+      {},
+      true,
+    ],
+    [
+      'alternative keys across sources',
+      { eventId: 'conference-2026' },
+      { fromApp: 'vendor' },
+      true,
+    ],
+    ['missing condition', { event_id: 'conference-2026' }, {}, false],
+    [
+      'mismatched condition',
+      { event_id: 'conference-2026', from_app: 'other' },
+      {},
+      false,
+    ],
+    [
+      'exact metadata key spelling',
+      { Event_id: 'conference-2026', from_app: 'vendor' },
+      {},
+      false,
+    ],
+    [
+      'case-sensitive values',
+      { event_id: 'Conference-2026', from_app: 'vendor' },
+      {},
+      false,
+    ],
+    [
+      'untrimmed values',
+      { event_id: 'conference-2026', from_app: ' vendor ' },
+      {},
+      false,
+    ],
+  ])(
+    'matches all conditions using %s',
+    async (_label, metadata, intentMetadata, expectedMatch) => {
+      const result = await purchase(
+        { charge: { application: 'ca_example', metadata }, intentMetadata },
+        {
+          multi: {
+            applicationId: 'ca_example',
+            events: [
+              {
+                matchOn: [
+                  { keys: ['event_id', 'eventId'], pattern: 'conference-*' },
+                  { keys: ['from_app', 'fromApp'], pattern: 'vendor' },
+                ],
+                categoryId: 'conference-category-id',
+              },
+            ],
+          },
+        },
+      );
+      if (expectedMatch) {
+        expect(result.purchase).toMatchObject({
+          issues: [],
+          lines: [
+            {
+              integration: {
+                applicationId: 'ca_example',
+                categoryId: 'conference-category-id',
+              },
+            },
+          ],
+        });
+      } else {
+        expect(result.purchase?.lines).toEqual([]);
+        expect(result.purchase?.issues.length).toBeGreaterThan(0);
+      }
+    },
+  );
+
+  it.each([
+    [{ event_id: 'conference-2026', eventId: 'conference-2027' }, {}],
+    [{ event_id: 'conference-2026' }, { eventId: 'conference-2027' }],
+    [{ event_id: 'conference-2026' }, { event_id: 'conference-2027' }],
+  ])(
+    'requires review for conflicting alias values',
+    async (metadata, intentMetadata) => {
+      const result = await purchase(
+        { charge: { application: 'ca_example', metadata }, intentMetadata },
+        {
+          aliases: {
+            applicationId: 'ca_example',
+            events: [
+              {
+                matchOn: [
+                  { keys: ['event_id', 'eventId'], pattern: 'conference-*' },
+                ],
+                categoryId: 'conference-category-id',
+              },
+            ],
+          },
+        },
+      );
+      expect(result.purchase?.lines).toEqual([]);
+      expect(result.purchase?.issues.join(' ')).toMatch(/conflicting/i);
+    },
+  );
+
+  it('skips a partially matching event and records the actual alias used by the next event', async () => {
+    const result = await purchase(
+      {
+        charge: {
+          application: 'ca_example',
+          metadata: { eventId: 'conference-2026' },
+        },
+      },
+      {
+        ordered: {
+          applicationId: 'ca_example',
+          events: [
+            {
+              matchOn: [
+                { keys: ['event_id', 'eventId'], pattern: 'conference-*' },
+                { keys: ['from_app'], pattern: 'vendor' },
+              ],
+              categoryId: 'wrong-category',
+            },
+            {
+              matchOn: [{ keys: ['event_id', 'eventId'], pattern: '*' }],
+              categoryId: 'fallback-category',
+            },
+          ],
+        },
+      },
+    );
+    expect(result.purchase).toMatchObject({
+      issues: [],
+      lines: [
+        {
+          integration: {
+            matchedOn: [{ key: 'eventId', value: 'conference-2026' }],
+            categoryId: 'fallback-category',
+          },
+        },
+      ],
+    });
+  });
+
+  it('accepts identical values across aliases and sources', async () => {
+    const result = await purchase(
+      {
+        charge: {
+          application: 'ca_example',
+          metadata: { event_id: 'event-example', eventId: 'event-example' },
+        },
+        intentMetadata: { event_id: 'event-example' },
+      },
+      {
+        aliases: {
+          applicationId: 'ca_example',
+          events: [
+            {
+              matchOn: [{ keys: ['event_id', 'eventId'], pattern: 'event-*' }],
+              categoryId: 'conference-category-id',
+            },
+          ],
+        },
+      },
+    );
+    expect(result.purchase?.issues).toEqual([]);
+    expect(result.purchase?.lines[0]?.integration?.categoryId).toBe(
+      'conference-category-id',
+    );
+  });
+
+  it('suggests separate AND conditions for business metadata without event fields', async () => {
+    const options = {
+      charge: {
+        application: 'ca_missing',
+        metadata: {
+          from_app: 'com.example.vendor',
+          device_charge_description: 'Vendor payment',
+          email: 'private-email-value',
+        },
+      },
+    };
+    const result = await purchase(options);
+    const hint = result.purchase?.integrationConfigHint;
+    expect(hint).toMatchObject({
+      needsMetadataSelection: false,
+      rule: {
+        applicationId: 'ca_missing',
+        events: [
+          {
+            matchOn: [
+              {
+                keys: ['device_charge_description'],
+                pattern: 'Vendor payment',
+              },
+              { keys: ['from_app'], pattern: 'com.example.vendor' },
+            ],
+          },
+        ],
+      },
+    });
+    expect(result.purchase?.issues.join(' ')).not.toContain(
+      'private-email-value',
+    );
+    const event = hint?.rule.events[0];
+    if (!event) throw new Error('Expected a suggested event');
+    const matched = await purchase(options, {
+      suggested: {
+        applicationId: 'ca_missing',
+        events: [
+          {
+            matchOn: event.matchOn,
+            categoryId: 'vendor-category',
+          },
+        ],
+      },
+    });
+    expect(matched.purchase?.issues).toEqual([]);
+    expect(matched.purchase?.lines[0]?.integration?.categoryId).toBe(
+      'vendor-category',
+    );
+  });
+
   it('uses application ID and a configurable metadata key without interpreting the rule label', async () => {
     const result = await purchase();
     expect(result.purchase).toMatchObject({
@@ -59,8 +288,7 @@ describe('application metadata allocation', () => {
           currency: 'nzd',
           integration: {
             applicationId: 'ca_example',
-            eventIdMetadataKey: 'event_code',
-            eventId: 'event-example',
+            matchedOn: [{ key: 'event_code', value: 'event-example' }],
             categoryId: 'conference-category-id',
           },
         },
@@ -108,10 +336,9 @@ describe('application metadata allocation', () => {
     expect(parseYaml(fragment ?? '')).toEqual({
       'replace-with-integration-label': {
         applicationId: 'ca_missing',
-        eventIdMetadataKey: 'plan',
         events: [
           {
-            pattern: 'plan-example',
+            matchOn: [{ keys: ['plan'], pattern: 'plan-example' }],
             'actual-group': 'replace-with-actual-group-name',
             'actual-category-name': 'replace-with-actual-category-name',
           },
@@ -131,20 +358,25 @@ describe('application metadata allocation', () => {
       });
       const issue = result.purchase?.issues[0] ?? '';
       expect(issue).toContain('ca_missing');
-      expect(issue).toContain('"eventIdMetadataKey":"plan"');
+      expect(issue).toContain('"keys":["plan"]');
       expect(issue).toContain('"pattern":"intent-plan-example"');
     },
   );
 
   it.each([
     [
-      'multiple metadata keys',
-      { plan: 'plan-example', event_id: 'event-example' },
-      {},
-    ],
-    [
       'conflicting metadata values',
       { plan: 'charge-plan' },
+      { plan: 'intent-plan' },
+    ],
+    [
+      'blank and populated metadata values',
+      { plan: ' ' },
+      { plan: 'intent-plan' },
+    ],
+    [
+      'empty and populated metadata values',
+      { plan: '' },
       { plan: 'intent-plan' },
     ],
     ['no business metadata', { email: 'private-email-value' }, {}],
@@ -156,9 +388,7 @@ describe('application metadata allocation', () => {
         intentMetadata,
       });
       const issue = result.purchase?.issues[0] ?? '';
-      expect(issue).toContain(
-        '"eventIdMetadataKey":"replace-with-metadata-key"',
-      );
+      expect(issue).toContain('"keys":["replace-with-metadata-key"]');
       expect(issue).toContain('"pattern":"replace-with-metadata-value"');
       expect(issue).not.toContain('private-email-value');
       expect(result.purchase?.lines).toEqual([]);
@@ -174,7 +404,7 @@ describe('application metadata allocation', () => {
     });
     const issue = result.purchase?.issues[0] ?? '';
     expect(issue).toContain('ca_example');
-    expect(issue).toContain('"eventIdMetadataKey":"event_code"');
+    expect(issue).toContain('"keys":["event_code"]');
     expect(issue).toContain('"pattern":"unmapped-event"');
     expect(result.purchase?.lines).toEqual([]);
   });
@@ -190,7 +420,8 @@ describe('application metadata allocation', () => {
     const fragment = parseYaml(yaml ?? '');
     expect(
       fragment['replace-with-integration-label'].events.map(
-        (event: { pattern: string }) => event.pattern,
+        (event: { matchOn: { pattern: string }[] }) =>
+          event.matchOn[0]?.pattern,
       ),
     ).toEqual(['plan: \\"quoted\\"\nstripe: \\{\\}']);
     expect(issue).not.toContain('\n');
@@ -212,20 +443,24 @@ describe('application metadata allocation', () => {
       result.purchase?.issues[0]?.split('Add under stripe.integrations: ')[1] ??
         '',
     );
-    const pattern =
-      fragment['replace-with-integration-label'].events[0].pattern;
+    const matchOn =
+      fragment['replace-with-integration-label'].events[0].matchOn;
     const mappings = {
       suggested: {
         applicationId: 'ca_missing',
-        eventIdMetadataKey: 'plan',
-        events: [{ pattern, categoryId: 'suggested-category' }],
+        events: [{ matchOn, categoryId: 'suggested-category' }],
       },
     };
     const matched = await purchase(options, mappings);
     expect(matched.purchase).toMatchObject({
       issues: [],
       lines: [
-        { integration: { eventId: value, categoryId: 'suggested-category' } },
+        {
+          integration: {
+            matchedOn: [{ key: 'plan', value }],
+            categoryId: 'suggested-category',
+          },
+        },
       ],
     });
     const other = await purchase(
@@ -277,9 +512,11 @@ describe('application metadata allocation', () => {
         await collectMovements(server.stripe, range, {
           refund: {
             applicationId: 'ca_example',
-            eventIdMetadataKey: 'event_code',
             events: [
-              { pattern: 'event-*', categoryId: 'conference-category-id' },
+              {
+                matchOn: [{ keys: ['event_code'], pattern: 'event-*' }],
+                categoryId: 'conference-category-id',
+              },
             ],
           },
         }),
@@ -364,8 +601,12 @@ describe('application metadata allocation', () => {
           ...rules,
           'another-label': {
             applicationId: 'ca_example',
-            eventIdMetadataKey: key,
-            events: [{ pattern: '*', categoryId: 'conference-category-id' }],
+            events: [
+              {
+                matchOn: [{ keys: [key], pattern: '*' }],
+                categoryId: 'conference-category-id',
+              },
+            ],
           },
         },
       );
@@ -390,9 +631,8 @@ describe('application metadata allocation', () => {
         {
           ordered: {
             applicationId: 'ca_example',
-            eventIdMetadataKey: 'event_code',
             events: patterns.map((pattern, index) => ({
-              pattern,
+              matchOn: [{ keys: ['event_code'], pattern }],
               categoryId:
                 index === selected ? 'selected-category' : 'other-category',
             })),
@@ -404,7 +644,7 @@ describe('application metadata allocation', () => {
         lines: [
           {
             integration: {
-              eventId: 'event-example',
+              matchedOn: [{ key: 'event_code', value: 'event-example' }],
               categoryId: 'selected-category',
             },
           },
@@ -424,8 +664,12 @@ describe('application metadata allocation', () => {
     const result = await purchase(options, {
       fallback: {
         applicationId: 'ca_example',
-        eventIdMetadataKey: 'event_code',
-        events: [{ pattern: '*', categoryId: 'fallback-category' }],
+        events: [
+          {
+            matchOn: [{ keys: ['event_code'], pattern: '*' }],
+            categoryId: 'fallback-category',
+          },
+        ],
       },
     });
     expect(result.purchase?.lines).toEqual([]);

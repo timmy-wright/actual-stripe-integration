@@ -37,7 +37,15 @@ const categoryReference = z
         value['actual-category-name'] !== undefined),
     'Specify actual-category-id or both actual-group and actual-category-name.',
   );
-const eventMapping = categoryReference.safeExtend({ pattern: name });
+const matchCondition = z.strictObject({
+  keys: z.array(name).min(1, 'Expected at least one metadata key'),
+  pattern: name,
+});
+const eventMapping = categoryReference.safeExtend({
+  matchOn: z
+    .array(matchCondition)
+    .min(1, 'Expected at least one match condition'),
+});
 function namedRecord<T extends z.ZodType>(value: T) {
   // Map validation preserves names such as "__proto__".
   return z
@@ -65,7 +73,6 @@ const nameConfigSchema = z.strictObject({
 });
 const integrationRule = z.strictObject({
   applicationId: identifier,
-  eventIdMetadataKey: name,
   events: z.array(eventMapping).min(1, 'Expected at least one event mapping'),
 });
 const version3Schema = z
@@ -92,13 +99,19 @@ const version3Schema = z
       for (const [index, event] of rule.events.entries()) {
         const key = JSON.stringify([
           rule.applicationId,
-          rule.eventIdMetadataKey,
-          event.pattern,
+          event.matchOn
+            .map((condition) =>
+              JSON.stringify([
+                [...new Set(condition.keys)].sort(),
+                condition.pattern,
+              ]),
+            )
+            .sort(),
         ]);
         if (seen.has(key) && seen.get(key) !== label)
           context.addIssue({
             code: 'custom',
-            path: ['stripe', 'integrations', label, 'events', index, 'pattern'],
+            path: ['stripe', 'integrations', label, 'events', index, 'matchOn'],
             message:
               'Integration event mappings overlap; labels must not affect matching.',
           });
@@ -117,13 +130,13 @@ export type NameConfig = z.infer<typeof nameConfigSchema>;
 export type Version3Config = z.infer<typeof version3Schema>;
 export type CategoryReference = z.infer<typeof categoryReference>;
 export type IntegrationRule = z.infer<typeof integrationRule>;
+export type MatchCondition = z.infer<typeof matchCondition>;
 export type IntegrationConfig = z.infer<typeof configSchema>;
 export type ResolvedIntegrationRules = Record<
   string,
   {
     applicationId: string;
-    eventIdMetadataKey: string;
-    events: { pattern: string; categoryId: string }[];
+    events: { matchOn: MatchCondition[]; categoryId: string }[];
   }
 >;
 export type ResolvedConfig = IdConfig & {

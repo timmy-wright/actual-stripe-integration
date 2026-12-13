@@ -15,11 +15,16 @@ stripe:
   integrations:
     humanitix:
       applicationId: ca_replace_with_application_id
-      eventIdMetadataKey: event_id
       events:
-        - pattern: 'conference-*'
+        - matchOn:
+            - keys: [event_id, eventId, event_code]
+              pattern: 'conference-*'
+            - keys: [from_app, fromApp]
+              pattern: 'com.example.tickets'
           actual-group: Income
           actual-category-name: Conference
-        - pattern: '*'
+        - matchOn:
+            - keys: [event_id, eventId, event_code]
+              pattern: '*'
           actual-group: Income
           actual-category-name: Membership

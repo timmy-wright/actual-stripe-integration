@@ -135,6 +135,8 @@ function integrationConfigHint(
     'event_id',
     'eventId',
     'event_code',
+    'event_name',
+    'eventName',
     'plan',
     'plan_id',
     'planId',
@@ -144,14 +146,22 @@ function integrationConfigHint(
     'price',
     'price_id',
     'priceId',
+    'device_charge_description',
+    'deviceChargeDescription',
+    'from_app',
+    'fromApp',
   ];
   const candidates = new Map<string, { key: string; value: string }>();
+  const valuesByKey = new Map<string, Set<string>>();
   function businessMetadata(metadata: Stripe.Metadata | null) {
     const values = new Map<string, string>();
     for (const key of businessKeys) {
       const value = metadataValue(metadata, key);
       if (value !== undefined) {
         values.set(key, value);
+        const distinctValues = valuesByKey.get(key) ?? new Set<string>();
+        distinctValues.add(value);
+        valuesByKey.set(key, distinctValues);
         if (value.trim()) {
           candidates.set(JSON.stringify([key, value]), { key, value });
         }
@@ -163,25 +173,34 @@ function integrationConfigHint(
     charge: businessMetadata(charge.metadata),
     paymentIntent: businessMetadata(intent.metadata),
   };
-  const candidate =
-    candidates.size === 1 ? [...candidates.values()][0] : undefined;
+  const needsMetadataSelection =
+    candidates.size === 0 ||
+    [...valuesByKey.values()].some((values) => values.size > 1);
+  const conditions = needsMetadataSelection
+    ? [
+        {
+          key: 'replace-with-metadata-key',
+          value: 'replace-with-metadata-value',
+        },
+      ]
+    : [...candidates.values()];
   const rule = {
     applicationId,
-    eventIdMetadataKey: candidate?.key ?? 'replace-with-metadata-key',
     events: [
       {
-        // Suggested patterns must match only the observed metadata value.
-        pattern:
-          candidate?.value.replace(/[\\*?[\]{}()!+@"|]/g, '\\$&') ??
-          'replace-with-metadata-value',
+        matchOn: conditions.map(({ key, value }) => ({
+          keys: [key],
+          // Suggested patterns must match only the observed metadata value.
+          pattern: value.replace(/[\\*?[\]{}()!+@"|]/g, '\\$&'),
+        })),
         'actual-group': 'replace-with-actual-group-name',
         'actual-category-name': 'replace-with-actual-category-name',
       },
     ],
   };
-  const instruction = candidate
-    ? 'Verify the suggested metadata selector and replace the integration label and Actual category placeholders.'
-    : 'Choose a metadata key/value from the candidates, or inspect the referenced payment if none are shown; replace all placeholders.';
+  const instruction = needsMetadataSelection
+    ? 'Choose metadata keys and patterns from the candidates, or inspect the referenced payment if none are shown; replace all placeholders.'
+    : 'Verify the suggested metadata conditions and replace the integration label and Actual category placeholders.';
   const message =
     reason === 'missing-integration'
       ? 'No configured integration matches the payment application'
@@ -191,7 +210,7 @@ function integrationConfigHint(
     paymentIntentId: intent.id,
     reason,
     rule,
-    needsMetadataSelection: candidate === undefined,
+    needsMetadataSelection,
   };
 }
 
@@ -237,32 +256,37 @@ async function integrationPurchase(
   }
   const matches: IntegrationAllocation[] = [];
   for (const rule of applicationRules) {
-    const key = rule.eventIdMetadataKey;
-    const chargeEvent = metadataValue(charge.metadata, key);
-    const intentEvent = metadataValue(intent.metadata, key);
-    if (
-      chargeEvent !== undefined &&
-      intentEvent !== undefined &&
-      chargeEvent !== intentEvent
-    ) {
-      purchase.issues.push(
-        'Charge and PaymentIntent have conflicting integration event metadata.',
-      );
-      return purchase;
-    }
-    const eventId = intentEvent ?? chargeEvent;
-    const categoryId =
-      eventId === undefined
-        ? undefined
-        : rule.events.find((event) => picomatch.isMatch(eventId, event.pattern))
-            ?.categoryId;
-    if (eventId !== undefined && categoryId !== undefined) {
-      matches.push({
-        applicationId: rule.applicationId,
-        eventIdMetadataKey: key,
-        eventId,
-        categoryId,
-      });
+    for (const event of rule.events) {
+      const matchedOn: IntegrationAllocation['matchedOn'] = [];
+      for (const condition of event.matchOn) {
+        const values = condition.keys.flatMap((key) => {
+          const candidates = [
+            metadataValue(charge.metadata, key),
+            metadataValue(intent.metadata, key),
+          ];
+          return candidates.flatMap((value) =>
+            value !== undefined ? [{ key, value }] : [],
+          );
+        });
+        if (new Set(values.map(({ value }) => value)).size > 1) {
+          purchase.issues.push(
+            'Charge, PaymentIntent, or alternative keys have conflicting integration event metadata.',
+          );
+          return purchase;
+        }
+        const match = values[0];
+        if (match && picomatch.isMatch(match.value, condition.pattern)) {
+          matchedOn.push(match);
+        }
+      }
+      if (matchedOn.length === event.matchOn.length) {
+        matches.push({
+          applicationId: rule.applicationId,
+          matchedOn,
+          categoryId: event.categoryId,
+        });
+        break;
+      }
     }
   }
   const match = matches[0];

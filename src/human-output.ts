@@ -101,7 +101,7 @@ function integrationConfigLines(hint: IntegrationConfigHint): string[] {
     'Add this under stripe.integrations (replace the label and sample Actual names):',
     ...(hint.needsMetadataSelection
       ? [
-          'Choose the metadata key and event pattern explicitly; they could not be determined unambiguously.',
+          'Choose the metadata keys and patterns explicitly; they could not be determined unambiguously.',
         ]
       : []),
     '',

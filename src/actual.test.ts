@@ -1166,10 +1166,9 @@ describe('payout validation CLI', () => {
           expect(parseYaml(yaml)).toEqual({
             'new-integration': {
               applicationId: 'ca_missing',
-              eventIdMetadataKey: 'plan',
               events: [
                 {
-                  pattern: 'plan-example',
+                  matchOn: [{ keys: ['plan'], pattern: 'plan-example' }],
                   'actual-group': 'Income',
                   'actual-category-name': 'Event Income',
                 },
@@ -1189,7 +1188,7 @@ ${yaml}
           ).not.toThrow();
           expect(output).not.toContain('Business metadata candidates:');
         } else {
-          expect(output).toContain('"eventIdMetadataKey":"plan"');
+          expect(output).toContain('"keys":["plan"]');
           expect(output).toContain('Add under stripe.integrations:');
           expect(output).not.toContain('has no integration section');
         }
@@ -1214,27 +1213,40 @@ ${yaml}
     });
 
     it.each([
-      ['missing metadata', {}],
+      ['missing metadata', {}, {}],
       [
-        'ambiguous metadata',
-        { plan: 'plan-example', event_id: 'event-example' },
+        'conflicting metadata',
+        { plan: 'plan-example' },
+        { plan: 'another-plan' },
       ],
-    ])('does not invent a selector for %s', async (_label, metadata) => {
-      const result = await integrationAudit({
-        charge: { application: 'ca_missing', metadata },
-      });
-      expect(result.code).toBe(2);
-      const output = stdout.join('\n');
-      expect(output).toContain(
-        'Choose the metadata key and event pattern explicitly',
-      );
-      const yaml = integrationYaml(output);
-      expect(parseYaml(yaml)['new-integration']).toMatchObject({
-        applicationId: 'ca_missing',
-        eventIdMetadataKey: 'replace-with-metadata-key',
-        events: [{ pattern: 'replace-with-metadata-value' }],
-      });
-    });
+    ])(
+      'does not invent a selector for %s',
+      async (_label, metadata, intentMetadata) => {
+        const result = await integrationAudit({
+          charge: { application: 'ca_missing', metadata },
+          intentMetadata,
+        });
+        expect(result.code).toBe(2);
+        const output = stdout.join('\n');
+        expect(output).toContain(
+          'Choose the metadata keys and patterns explicitly',
+        );
+        const yaml = integrationYaml(output);
+        expect(parseYaml(yaml)['new-integration']).toMatchObject({
+          applicationId: 'ca_missing',
+          events: [
+            {
+              matchOn: [
+                {
+                  keys: ['replace-with-metadata-key'],
+                  pattern: 'replace-with-metadata-value',
+                },
+              ],
+            },
+          ],
+        });
+      },
+    );
 
     it('keeps other payment issues alongside the integration suggestion', async () => {
       const result = await integrationAudit({
@@ -1281,7 +1293,7 @@ ${yaml}
                 ...rule,
                 events: [
                   {
-                    pattern: rule.events[0].pattern,
+                    matchOn: rule.events[0].matchOn,
                     categoryId: 'conference-category-id',
                   },
                 ],
@@ -1293,7 +1305,7 @@ ${yaml}
             lines: [
               {
                 integration: {
-                  eventId: value,
+                  matchedOn: [{ key: 'plan', value }],
                   categoryId: 'conference-category-id',
                 },
               },
@@ -1560,8 +1572,7 @@ ${yaml}
                 amount: 15000,
                 integration: {
                   applicationId: 'ca_example',
-                  eventIdMetadataKey: 'event_code',
-                  eventId: 'event-example',
+                  matchedOn: [{ key: 'event_code', value: 'event-example' }],
                 },
               },
               { categoryId: 'stripe-fees-category-id', amount: -465 },

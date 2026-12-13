@@ -198,6 +198,95 @@ function candidatesFor(
     .map((candidate) => ({ candidate, method: 'amount-date' }));
 }
 
+function matchPayouts(
+  batches: PayoutBatch[],
+  actual: Pick<
+    Extract<ActualPayoutData, { valid: true }>,
+    'transactions' | 'payees'
+  >,
+  accountId: string,
+  currency: string,
+  dateToleranceDays: number,
+) {
+  const payees = new Map(actual.payees.map((payee) => [payee.id, payee.name]));
+  const candidates: Candidate[] = actual.transactions
+    .filter(
+      (transaction) =>
+        transaction.account === accountId &&
+        !transaction.is_child &&
+        !transaction.parent_id &&
+        !transaction.tombstone &&
+        !transaction._deleted &&
+        !transaction.starting_balance_flag,
+    )
+    .map((transaction) => {
+      const text = [
+        transaction.imported_id,
+        transaction.imported_payee,
+        transaction.notes,
+        transaction.payee ? payees.get(transaction.payee) : undefined,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const payoutIds = new Set(text.match(/\bpo_[a-zA-Z0-9_]+\b/g) ?? []);
+      const references = new Set(payoutIds);
+      for (const { payout } of batches) {
+        if (
+          payout.trace_id?.status === 'supported' &&
+          payout.trace_id.value &&
+          containsReference(text, payout.trace_id.value)
+        )
+          references.add(payout.id);
+      }
+      return { transaction, text, payoutIds, references };
+    });
+  const matches = batches.map((batch) => ({
+    batch,
+    choices: candidatesFor(batch, candidates, currency, dateToleranceDays),
+  }));
+  const uses = new Map<string, number>();
+  for (const { choices } of matches) {
+    for (const { candidate } of choices)
+      uses.set(
+        candidate.transaction.id,
+        (uses.get(candidate.transaction.id) ?? 0) + 1,
+      );
+  }
+  return matches.map(({ batch, choices }) => {
+    const selected = choices.length === 1 ? choices[0] : undefined;
+    const transaction = selected?.candidate.transaction;
+    const issues: string[] = [];
+    if (!transaction) {
+      issues.push(
+        choices.length === 0
+          ? payoutIssueMessages.missingActual
+          : 'Multiple Actual deposits match this payout.',
+      );
+    } else {
+      if (
+        selected.candidate.references.size > 1 ||
+        uses.get(transaction.id) !== 1
+      )
+        issues.push(
+          'Conflicting or ambiguous payout references; an Actual deposit cannot satisfy multiple payouts.',
+        );
+      if (transaction.amount !== batch.payout.amount)
+        issues.push(
+          `Deposit amount differs: expected ${batch.payout.amount}, actual ${transaction.amount}.`,
+        );
+    }
+    return {
+      batch,
+      transaction,
+      matchMethod: selected?.method ?? null,
+      candidateTransactionIds: choices.map(
+        ({ candidate }) => candidate.transaction.id,
+      ),
+      issues,
+    };
+  });
+}
+
 export function analyzePayouts(
   batches: PayoutBatch[],
   actual: Extract<ActualPayoutData, { valid: true }>,
@@ -236,50 +325,15 @@ export function analyzePayouts(
       };
     });
   }
-  const payees = new Map(actual.payees.map((payee) => [payee.id, payee.name]));
-  const candidates: Candidate[] = actual.transactions
-    .filter(
-      (transaction) =>
-        transaction.account === config.actual.accountId &&
-        !transaction.is_child &&
-        !transaction.parent_id &&
-        !transaction.tombstone &&
-        !transaction._deleted &&
-        !transaction.starting_balance_flag,
-    )
-    .map((transaction) => {
-      const text = [
-        transaction.imported_id,
-        transaction.imported_payee,
-        transaction.notes,
-        transaction.payee ? payees.get(transaction.payee) : undefined,
-      ]
-        .filter(Boolean)
-        .join('\n');
-      const payoutIds = new Set(text.match(/\bpo_[a-zA-Z0-9_]+\b/g) ?? []);
-      const references = new Set(payoutIds);
-      for (const { payout } of batches) {
-        if (
-          payout.trace_id?.status === 'supported' &&
-          payout.trace_id.value &&
-          containsReference(text, payout.trace_id.value)
-        )
-          references.add(payout.id);
-      }
-      return { transaction, text, payoutIds, references };
-    });
-  const matches = batches.map((batch) =>
-    candidatesFor(batch, candidates, currency, dateToleranceDays),
+  const matches = matchPayouts(
+    batches,
+    actual,
+    config.actual.accountId,
+    currency,
+    dateToleranceDays,
   );
-  const uses = new Map<string, number>();
-  for (const match of matches) {
-    for (const { candidate } of match)
-      uses.set(
-        candidate.transaction.id,
-        (uses.get(candidate.transaction.id) ?? 0) + 1,
-      );
-  }
-  const analyses = batches.map((batch, index) => {
+  const analyses = matches.map((match) => {
+    const { batch, transaction } = match;
     const issues = [...batch.issues];
     const blockers = [...batch.issues];
     const splitRepairBlockers = [...batch.issues];
@@ -321,29 +375,10 @@ export function analyzePayouts(
       expectedCategories = categoryTotals(entries);
       allocationComplete = issues.length === 0;
     }
-    const choices = matches[index] ?? [];
-    const selected = choices.length === 1 ? choices[0] : undefined;
-    const transaction = selected?.candidate.transaction;
+    for (const issue of match.issues) block(issue);
     let actualCategories: CategoryTotal[] = [];
     let lines: ActualTransaction[] = [];
-    if (!transaction) {
-      block(
-        choices.length === 0
-          ? payoutIssueMessages.missingActual
-          : 'Multiple Actual deposits match this payout.',
-      );
-    } else {
-      if (
-        selected.candidate.references.size > 1 ||
-        uses.get(transaction.id) !== 1
-      )
-        block(
-          'Conflicting or ambiguous payout references; an Actual deposit cannot satisfy multiple payouts.',
-        );
-      if (transaction.amount !== batch.payout.amount)
-        block(
-          `Deposit amount differs: expected ${batch.payout.amount}, actual ${transaction.amount}.`,
-        );
+    if (transaction) {
       lines = transaction.is_parent
         ? (transaction.subtransactions ??
           actual.transactions.filter(
@@ -391,10 +426,8 @@ export function analyzePayouts(
       currency: batch.payout.currency,
       payoutStatus: batch.payout.status,
       status: issues.length === 0 ? 'valid' : 'needs-review',
-      matchMethod: selected?.method ?? null,
-      candidateTransactionIds: choices.map(
-        ({ candidate }) => candidate.transaction.id,
-      ),
+      matchMethod: match.matchMethod,
+      candidateTransactionIds: match.candidateTransactionIds,
       actualTransactionId: transaction?.id ?? null,
       expectedAmount: batch.payout.amount,
       actualAmount: transaction?.amount ?? null,
