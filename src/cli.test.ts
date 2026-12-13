@@ -1,6 +1,21 @@
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runCli } from './cli.js';
+import * as stripeAdapter from './stripe.js';
+import { balance, createStripeFixture, page } from './test/stripe-fixture.js';
+
+const configPath = fileURLToPath(
+  new URL('../config.example.yaml', import.meta.url),
+);
+const previewArgs = [
+  'preview',
+  '--config',
+  configPath,
+  '--from',
+  '2026-01-01',
+  '--to',
+  '2026-02-01',
+];
 
 describe('CLI', () => {
   let stdout: string[];
@@ -19,6 +34,7 @@ describe('CLI', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it('shows help without configuration or credentials', async () => {
@@ -66,5 +82,130 @@ describe('CLI', () => {
     ).toBe(1);
     expect(stderr.join('\n')).toContain('missing-config-for-cli-test.yaml');
     expect(stdout).toEqual([]);
+  });
+
+  it.each([
+    ['missing dates', ['preview', '--config', configPath]],
+    [
+      'invalid calendar date',
+      [
+        ...previewArgs.slice(0, 3),
+        '--from',
+        '2026-02-30',
+        '--to',
+        '2026-03-01',
+      ],
+    ],
+    [
+      'reversed dates',
+      [
+        ...previewArgs.slice(0, 3),
+        '--from',
+        '2026-03-01',
+        '--to',
+        '2026-01-01',
+      ],
+    ],
+    [
+      'validate with dates',
+      ['validate', '--config', configPath, '--from', '2026-01-01'],
+    ],
+    ['help with dates', ['--help', '--from', '2026-01-01']],
+  ])(
+    'rejects %s before attempting a Stripe connection',
+    async (_name, args) => {
+      vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_not_used');
+      const client = vi.spyOn(stripeAdapter, 'createStripeClient');
+      expect(await runCli(args)).toBe(1);
+      expect(stderr.join(' ')).toMatch(/error/i);
+      expect(client).not.toHaveBeenCalled();
+      expect(stdout).toEqual([]);
+    },
+  );
+
+  it.each(['', '   '])(
+    'requires a nonblank Stripe key before connecting',
+    async (key) => {
+      vi.stubEnv('STRIPE_SECRET_KEY', key);
+      const client = vi.spyOn(stripeAdapter, 'createStripeClient');
+      expect(await runCli(previewArgs)).toBe(1);
+      expect(stderr.join(' ')).toContain('STRIPE_SECRET_KEY');
+      expect(client).not.toHaveBeenCalled();
+    },
+  );
+
+  it('prints one JSON report and exits 0 for fully resolved activity', async () => {
+    const server = await createStripeFixture((url) => ({
+      body: page(
+        [
+          balance({
+            type: 'stripe_fee',
+            source: null,
+            amount: -50,
+            fee: 0,
+            net: -50,
+          }),
+        ],
+        url.pathname,
+      ),
+    }));
+    try {
+      vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_fixture_only');
+      vi.spyOn(stripeAdapter, 'createStripeClient').mockReturnValue(
+        server.stripe,
+      );
+      expect(await runCli(previewArgs)).toBe(0);
+      expect(stdout).toHaveLength(1);
+      expect(JSON.parse(stdout[0] ?? '')).toMatchObject({
+        mode: 'preview',
+        needsReview: false,
+        totals: [
+          { currency: 'nzd', ledgerNet: -50, proposedNet: -50, difference: 0 },
+        ],
+      });
+      expect(stderr).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('prints the unresolved report but returns review exit code 2', async () => {
+    const server = await createStripeFixture((url) => ({
+      body: page([balance({ type: 'adjustment', source: null })], url.pathname),
+    }));
+    try {
+      vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_fixture_only');
+      vi.spyOn(stripeAdapter, 'createStripeClient').mockReturnValue(
+        server.stripe,
+      );
+      expect(await runCli(previewArgs)).toBe(2);
+      expect(JSON.parse(stdout[0] ?? '')).toMatchObject({ needsReview: true });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('returns an operational error without partial JSON or sensitive upstream messages', async () => {
+    const server = await createStripeFixture(() => ({
+      status: 401,
+      body: {
+        error: {
+          type: 'invalid_request_error',
+          message: 'Key sk_test_do_not_print is invalid',
+        },
+      },
+    }));
+    try {
+      vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_fixture_only');
+      vi.spyOn(stripeAdapter, 'createStripeClient').mockReturnValue(
+        server.stripe,
+      );
+      expect(await runCli(previewArgs)).toBe(1);
+      expect(stdout).toEqual([]);
+      expect(stderr.join(' ')).toMatch(/Stripe.*401/);
+      expect(stderr.join(' ')).not.toContain('sk_test_');
+    } finally {
+      await server.close();
+    }
   });
 });
