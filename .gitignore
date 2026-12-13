@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+.cache/
+.actual/
+.env*
+!.env.example
+config.yaml
+config.local.yaml
+*.tsbuildinfo
+.DS_Store

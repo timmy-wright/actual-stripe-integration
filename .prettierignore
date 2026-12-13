@@ -1,0 +1,10 @@
+node_modules/
+dist/
+coverage/
+.cache/
+.actual/
+.env*
+!.env.example
+config.yaml
+config.local.yaml
+package-lock.json
