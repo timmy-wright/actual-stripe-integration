@@ -77,6 +77,15 @@ rules with different metadata keys can still be ambiguous for a given payment.
 Mixed-category tickets within one event and external order API lookups are not
 supported.
 
+Missing application or event mappings include the application ID, charge and
+PaymentIntent references, business metadata candidates, and a flow-style YAML
+fragment to add under `stripe.integrations`. Replace the integration label and
+Actual category placeholders. A selector is suggested only when there is one
+distinct metadata key/value candidate; otherwise choose it explicitly.
+Only standard event/plan/product/price metadata fields are shown, not customer,
+contact, IP, or order metadata. Custom fields may require inspecting the
+referenced payment. Suggestions never apply mappings or change the config.
+
 `validate` checks YAML syntax, duplicate keys, required fields, nonempty names
 or IDs, and unexpected fields. It does **not** check either service.
 
@@ -298,7 +307,8 @@ during January, funds becoming available, or payouts arriving in your bank.
 Prefer a restricted Stripe API key with read-only access to the resources used:
 balance transactions, charges, refunds, invoice payments, invoices and invoice
 lines, and Checkout Sessions and line items. Configured integration mappings
-also require **PaymentIntents read permission** for metadata fallback.
+also require **PaymentIntents read permission** for metadata fallback, including
+diagnostics for previously unmapped applications.
 Versions 2 and 3 need Products read permission when product-name mappings are
 configured. Configured product names absent from the
 catalogue abort the preview. The Stripe SDK performs only GET requests.

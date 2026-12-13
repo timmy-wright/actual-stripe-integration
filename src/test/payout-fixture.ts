@@ -31,7 +31,7 @@ export async function createPayoutFixture(
     noCheckout?: boolean;
     checkoutSessionCount?: number;
     charge?: Partial<typeof chargeFixture> & {
-      application?: string;
+      application?: string | null;
       metadata?: Record<string, string>;
     };
     intentMetadata?: Record<string, string>;

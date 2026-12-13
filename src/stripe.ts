@@ -117,6 +117,71 @@ async function invoicePurchase(
   return purchase;
 }
 
+function metadataValue(metadata: Stripe.Metadata | null, key: string) {
+  const value =
+    metadata && Object.hasOwn(metadata, key) ? metadata[key] : undefined;
+  return typeof value === 'string' ? value : undefined;
+}
+
+function integrationConfigHint(
+  reason: string,
+  applicationId: string,
+  charge: Stripe.Charge,
+  intent: Stripe.PaymentIntent,
+) {
+  const businessKeys = [
+    'event_id',
+    'eventId',
+    'event_code',
+    'plan',
+    'plan_id',
+    'planId',
+    'product',
+    'product_id',
+    'productId',
+    'price',
+    'price_id',
+    'priceId',
+  ];
+  const candidates = new Map<string, { key: string; value: string }>();
+  function businessMetadata(metadata: Stripe.Metadata | null) {
+    const values = new Map<string, string>();
+    for (const key of businessKeys) {
+      const value = metadataValue(metadata, key);
+      if (value !== undefined) {
+        values.set(key, value);
+        if (value.trim()) {
+          candidates.set(JSON.stringify([key, value]), { key, value });
+        }
+      }
+    }
+    return Object.fromEntries(values);
+  }
+  const metadata = {
+    charge: businessMetadata(charge.metadata),
+    paymentIntent: businessMetadata(intent.metadata),
+  };
+  const candidate =
+    candidates.size === 1 ? [...candidates.values()][0] : undefined;
+  const rule = {
+    applicationId,
+    eventIdMetadataKey: candidate?.key ?? 'replace-with-metadata-key',
+    events: Object.fromEntries([
+      [
+        candidate?.value ?? 'replace-with-metadata-value',
+        {
+          'actual-group': 'replace-with-actual-group-name',
+          'actual-category-name': 'replace-with-actual-category-name',
+        },
+      ],
+    ]),
+  };
+  const instruction = candidate
+    ? 'Verify the suggested metadata selector and replace the integration label and Actual category placeholders.'
+    : 'Choose a metadata key/value from the candidates, or inspect the referenced payment if none are shown; replace all placeholders.';
+  return `${reason} ${JSON.stringify(applicationId)} (charge ${JSON.stringify(charge.id)}, PaymentIntent ${JSON.stringify(intent.id)}). Business metadata candidates: ${JSON.stringify(metadata)}. ${instruction} Add under stripe.integrations: replace-with-integration-label: ${JSON.stringify(rule)}`;
+}
+
 async function integrationPurchase(
   stripe: Stripe,
   charge: Stripe.Charge,
@@ -125,17 +190,6 @@ async function integrationPurchase(
   rules: ResolvedIntegrationRules,
 ): Promise<Purchase> {
   const chargeApplication = objectId(charge.application);
-  if (
-    chargeApplication &&
-    !Object.values(rules).some(
-      (rule) => rule.applicationId === chargeApplication,
-    )
-  ) {
-    purchase.issues.push(
-      'No configured integration matches the payment application.',
-    );
-    return purchase;
-  }
   const intent = await stripe.paymentIntents.retrieve(paymentIntentId);
   const intentApplication = objectId(intent.application);
   if (
@@ -149,14 +203,28 @@ async function integrationPurchase(
     return purchase;
   }
   const applicationId = intentApplication ?? chargeApplication;
-  const matches: IntegrationAllocation[] = [];
-  function metadataValue(metadata: Stripe.Metadata | null, key: string) {
-    const value =
-      metadata && Object.hasOwn(metadata, key) ? metadata[key] : undefined;
-    return typeof value === 'string' ? value : undefined;
+  if (!applicationId) {
+    purchase.issues.push(
+      `Payment has no Stripe application ID (charge ${JSON.stringify(charge.id)}, PaymentIntent ${JSON.stringify(intent.id)}); an integration mapping cannot be suggested.`,
+    );
+    return purchase;
   }
-  for (const rule of Object.values(rules)) {
-    if (rule.applicationId !== applicationId) continue;
+  const applicationRules = Object.values(rules).filter(
+    (rule) => rule.applicationId === applicationId,
+  );
+  if (applicationRules.length === 0) {
+    purchase.issues.push(
+      integrationConfigHint(
+        'No configured integration matches the payment application',
+        applicationId,
+        charge,
+        intent,
+      ),
+    );
+    return purchase;
+  }
+  const matches: IntegrationAllocation[] = [];
+  for (const rule of applicationRules) {
     const key = rule.eventIdMetadataKey;
     const chargeEvent = metadataValue(charge.metadata, key);
     const intentEvent = metadataValue(intent.metadata, key);
@@ -188,7 +256,12 @@ async function integrationPurchase(
   if (matches.length !== 1 || !match) {
     purchase.issues.push(
       matches.length === 0
-        ? 'No configured integration event matches the payment metadata.'
+        ? integrationConfigHint(
+            'No configured integration event matches the payment metadata for application',
+            applicationId,
+            charge,
+            intent,
+          )
         : 'Multiple integration event mappings match the payment; allocation is ambiguous.',
     );
     return purchase;

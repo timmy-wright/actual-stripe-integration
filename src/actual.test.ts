@@ -222,6 +222,36 @@ describe('payout validation CLI', () => {
       ]);
     });
 
+    it.each([false, true])(
+      'includes missing integration setup details without customer metadata (human output: %s)',
+      async (humanOutput) => {
+        sdk.getTransactions.mockResolvedValue([deposit()]);
+        const result = await audit(
+          {
+            noCheckout: true,
+            charge: {
+              application: 'ca_missing',
+              metadata: { plan: 'plan-example', email: 'private-email-value' },
+            },
+          },
+          humanOutput ? ['--human-output'] : [],
+          payoutArgs.map((arg) =>
+            arg === namedConfigPath ? integrationOnlyConfigPath : arg,
+          ),
+        );
+        expect(result.code).toBe(2);
+        const output = humanOutput
+          ? stdout.join('\n')
+          : result.report.payouts[0].issues.join('\n');
+        expect(output).toContain('ca_missing');
+        expect(output).toContain('plan-example');
+        expect(output).toContain('"eventIdMetadataKey":"plan"');
+        expect(output).toContain('Add under stripe.integrations:');
+        expect(output).not.toContain('private-email-value');
+        expect(output).not.toContain('Actual category totals differ');
+      },
+    );
+
     it('reports uncoded deposits without a redundant category mismatch', async () => {
       sdk.getTransactions.mockResolvedValue([
         deposit({ is_parent: false, subtransactions: [] }),

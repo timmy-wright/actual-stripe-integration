@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 import { parseDateRange } from './dates.js';
 import { collectMovements } from './stripe.js';
 import type { ResolvedIntegrationRules } from './config.js';
@@ -75,6 +76,132 @@ describe('application metadata allocation', () => {
     expect(result.purchase?.lines[0]?.integration?.categoryId).toBe(
       'conference-category-id',
     );
+  });
+
+  it('provides a usable config fragment for a missing application without exposing customer metadata', async () => {
+    const result = await purchase({
+      charge: {
+        application: 'ca_missing',
+        metadata: {
+          plan: 'plan-example',
+          email: 'private-email-value',
+          ip_address: 'private-ip-value',
+          member_id: 'private-member-value',
+          order_id: 'private-order-value',
+        },
+      },
+      intentMetadata: {
+        plan: 'plan-example',
+        customer_name: 'private-name-value',
+      },
+    });
+    const issue = result.purchase?.issues[0] ?? '';
+    expect(issue).toContain('ca_missing');
+    expect(issue).toContain('ch_payment');
+    expect(issue).toContain('pi_payment');
+    expect(issue).toContain('plan-example');
+    expect(issue).not.toMatch(
+      /private-|email|ip_address|member_id|order_id|customer_name/,
+    );
+    const fragment = issue.split('Add under stripe.integrations: ')[1];
+    expect(fragment).toBeDefined();
+    expect(parseYaml(fragment ?? '')).toEqual({
+      'replace-with-integration-label': {
+        applicationId: 'ca_missing',
+        eventIdMetadataKey: 'plan',
+        events: {
+          'plan-example': {
+            'actual-group': 'replace-with-actual-group-name',
+            'actual-category-name': 'replace-with-actual-category-name',
+          },
+        },
+      },
+    });
+    expect(result.purchase?.lines).toEqual([]);
+  });
+
+  it.each(['ca_missing', null])(
+    'includes PaymentIntent-only business metadata when the charge application is %s',
+    async (application) => {
+      const result = await purchase({
+        charge: { application, metadata: {} },
+        intentApplication: 'ca_missing',
+        intentMetadata: { plan: 'intent-plan-example' },
+      });
+      const issue = result.purchase?.issues[0] ?? '';
+      expect(issue).toContain('ca_missing');
+      expect(issue).toContain('"eventIdMetadataKey":"plan"');
+      expect(issue).toContain('"intent-plan-example":');
+    },
+  );
+
+  it.each([
+    [
+      'multiple metadata keys',
+      { plan: 'plan-example', event_id: 'event-example' },
+      {},
+    ],
+    [
+      'conflicting metadata values',
+      { plan: 'charge-plan' },
+      { plan: 'intent-plan' },
+    ],
+    ['no business metadata', { email: 'private-email-value' }, {}],
+  ])(
+    'does not guess a selector for %s',
+    async (_label, metadata, intentMetadata) => {
+      const result = await purchase({
+        charge: { application: 'ca_missing', metadata },
+        intentMetadata,
+      });
+      const issue = result.purchase?.issues[0] ?? '';
+      expect(issue).toContain(
+        '"eventIdMetadataKey":"replace-with-metadata-key"',
+      );
+      expect(issue).toContain('"replace-with-metadata-value":');
+      expect(issue).not.toContain('private-email-value');
+      expect(result.purchase?.lines).toEqual([]);
+    },
+  );
+
+  it('includes config details when an existing application has an unmapped event', async () => {
+    const result = await purchase({
+      charge: {
+        application: 'ca_example',
+        metadata: { event_code: 'unmapped-event' },
+      },
+    });
+    const issue = result.purchase?.issues[0] ?? '';
+    expect(issue).toContain('ca_example');
+    expect(issue).toContain('"eventIdMetadataKey":"event_code"');
+    expect(issue).toContain('"unmapped-event":');
+    expect(result.purchase?.lines).toEqual([]);
+  });
+
+  it('keeps metadata values safely quoted in the suggested YAML', async () => {
+    const value = 'plan: "quoted"\nstripe: {}';
+    const result = await purchase({
+      charge: { application: 'ca_missing', metadata: { plan: value } },
+    });
+    const issue = result.purchase?.issues[0] ?? '';
+    const yaml = issue.split('Add under stripe.integrations: ')[1];
+    expect(yaml).toBeDefined();
+    const fragment = parseYaml(yaml ?? '');
+    expect(
+      Object.keys(fragment['replace-with-integration-label'].events),
+    ).toEqual([value]);
+    expect(issue).not.toContain('\n');
+  });
+
+  it('does not invent an application ID when none is available', async () => {
+    const result = await purchase({
+      charge: { metadata: { plan: 'plan-example' } },
+    });
+    const issue = result.purchase?.issues[0] ?? '';
+    expect(issue).toContain('no Stripe application ID');
+    expect(issue).toContain('ch_payment');
+    expect(issue).toContain('pi_payment');
+    expect(issue).not.toContain('Add under stripe.integrations:');
   });
 
   it.each([-15000, -1000])(
@@ -201,11 +328,17 @@ describe('application metadata allocation', () => {
     ).toBe(false);
   });
 
-  it('does not hide PaymentIntent permission failures behind a metadata fallback', async () => {
-    await expect(
-      purchase({ paymentIntentFailure: true }),
-    ).rejects.toMatchObject({ statusCode: 403 });
-  });
+  it.each(['ca_example', 'ca_missing'])(
+    'does not hide PaymentIntent permission failures for %s',
+    async (application) => {
+      await expect(
+        purchase({
+          charge: { application, metadata: { event_code: 'event-example' } },
+          paymentIntentFailure: true,
+        }),
+      ).rejects.toMatchObject({ statusCode: 403 });
+    },
+  );
 });
 
 afterEach(async () => {
