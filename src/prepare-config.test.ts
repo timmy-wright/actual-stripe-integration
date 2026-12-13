@@ -25,7 +25,7 @@ async function fixture(respond: Parameters<typeof createStripeFixture>[0]) {
 }
 
 describe('prepare-config', () => {
-  it('creates valid YAML for every product page, including archived products and safe name comments', async () => {
+  it('creates qualified name-based YAML for every product page, safely encoding product names', async () => {
     const output = await outputFile();
     const server = await fixture((url) => {
       if (url.pathname !== '/v1/products') {
@@ -65,19 +65,27 @@ describe('prepare-config', () => {
     expect(await prepareConfig(server.stripe, output.path)).toBe(2);
     const yaml = await readFile(output.path, 'utf8');
     expect(parseConfig(yaml)).toEqual({
-      version: 1,
+      version: 2,
       actual: {
-        accountId: 'replace-with-actual-stripe-account-id',
-        feesCategoryId: 'replace-with-actual-fees-category-id',
+        accountName: 'replace-with-actual-account-name',
+        feesCategory: {
+          'actual-group': 'replace-with-actual-group-name',
+          'actual-category-name': 'replace-with-actual-fees-category-name',
+        },
       },
       products: {
-        prod_archived: 'replace-with-actual-category-id',
-        prod_member: 'replace-with-actual-category-id',
+        'Conference\nversion: 999\nproducts: {}': {
+          'actual-group': 'replace-with-actual-group-name',
+          'actual-category-name': 'replace-with-actual-category-name',
+        },
+        'Annual membership': {
+          'actual-group': 'replace-with-actual-group-name',
+          'actual-category-name': 'replace-with-actual-category-name',
+        },
       },
     });
-    expect(yaml).toContain('# Annual membership');
-    expect(yaml).toContain('# Conference');
-    expect(yaml).toContain('version: 999');
+    expect(yaml).toContain('prod_member');
+    expect(yaml).toContain('prod_archived');
     expect(yaml).toContain(' (archived)');
     expect(
       server.requests.some(
@@ -87,6 +95,35 @@ describe('prepare-config', () => {
     expect(
       server.requests.every((url) => !url.searchParams.has('active')),
     ).toBe(true);
+  });
+
+  it('groups Stripe products sharing a name into one mapping and retains their IDs in comments', async () => {
+    const output = await outputFile();
+    const server = await fixture((url) => ({
+      body: page(
+        [
+          {
+            id: 'prod_old',
+            object: 'product',
+            active: false,
+            name: 'Membership',
+          },
+          {
+            id: 'prod_new',
+            object: 'product',
+            active: true,
+            name: 'Membership',
+          },
+        ],
+        url.pathname,
+      ),
+    }));
+    expect(await prepareConfig(server.stripe, output.path)).toBe(1);
+    const yaml = await readFile(output.path, 'utf8');
+    expect(Object.keys(parseConfig(yaml).products)).toEqual(['Membership']);
+    expect(yaml).toContain('prod_old');
+    expect(yaml).toContain('prod_new');
+    expect(yaml).toContain('(archived)');
   });
 
   it('refuses to overwrite existing configuration', async () => {

@@ -1,0 +1,13 @@
+version: 2
+actual:
+  accountName: Stripe
+  feesCategory:
+    actual-group: Bank Charges
+    actual-category-name: Stripe Fees
+products:
+  Membership:
+    actual-group: Income
+    actual-category-name: Membership
+  Conference:
+    actual-group: Income
+    actual-category-name: Conference

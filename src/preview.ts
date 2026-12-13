@@ -1,4 +1,4 @@
-import { type IntegrationConfig } from './config.js';
+import { type IdConfig } from './config.js';
 import { type DateRange } from './dates.js';
 
 export type ProductLine = {
@@ -77,10 +77,7 @@ export function sumAmounts(values: number[]): number {
   }, 0);
 }
 
-function allocate(
-  movement: Movement,
-  config: IntegrationConfig,
-): PreviewMovement {
+function allocate(movement: Movement, config: IdConfig): PreviewMovement {
   const { purchase, ...ledger } = movement;
   const entries: Entry[] = [];
   const issues: string[] = [];
@@ -201,7 +198,7 @@ function allocate(
 
 export function buildPreview(
   movements: Movement[],
-  config: IntegrationConfig,
+  config: IdConfig,
   range: DateRange,
 ): PreviewReport {
   const ids = new Set<string>();

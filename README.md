@@ -1,10 +1,11 @@
 # Actual Stripe Integration
 
 Read-only TypeScript CLI for previewing Stripe activity as categorised Actual
-Budget entries. Receipts are allocated using Stripe product IDs; recorded Stripe
+Budget entries. Receipts are mapped by Stripe product name or ID; recorded Stripe
 fees are shown separately.
 
-**No command connects to Actual or imports transactions.** The preview is a
+**No command imports transactions.** `validate-actual` and version 2 `preview`
+read Actual accounts, category groups, and categories. The preview is a
 review report, not an import-ready Actual API payload.
 
 ## Requirements
@@ -20,7 +21,40 @@ cp config.example.yaml config.yaml
 npm run dev -- validate --config config.yaml
 ```
 
-Replace the example IDs in `config.yaml` with your own:
+Use your exact Stripe product names and Actual account, group, and category names:
+
+```yaml
+version: 2
+actual:
+  accountName: Stripe
+  feesCategory:
+    actual-group: Bank Charges
+    actual-category-name: Stripe Fees
+products:
+  Membership:
+    actual-group: Income
+    actual-category-name: Membership
+  Conference:
+    actual-category-id: your-actual-category-id
+```
+
+Version 2 `products` keys are exact, case-sensitive **Stripe product names**.
+Each category selector uses `actual-group` plus `actual-category-name`, or an
+`actual-category-id`. The same selector format applies to `actual.feesCategory`.
+If an ID is supplied, it takes precedence over names; a missing ID is an error,
+not a reason to fall back to names.
+
+Category names are matched within their group. Ambiguous account names, group
+names, or category names within one group are errors. Names are not trimmed.
+All Stripe product IDs sharing a configured name receive the same mapping,
+including archived products. Renaming a Stripe product requires updating the
+configuration; deleted products cannot be resolved through the catalogue.
+At least one product mapping is required.
+
+`validate` checks YAML syntax, duplicate keys, required fields, nonempty names
+or IDs, and unexpected fields. It does **not** check either service.
+
+Existing version 1 ID-based configurations still work unchanged:
 
 ```yaml
 version: 1
@@ -32,20 +66,9 @@ products:
   prod_conference: conference-category-id
 ```
 
-| Field                   | Meaning                                         |
-| ----------------------- | ----------------------------------------------- |
-| `version`               | Configuration format version; currently `1`     |
-| `actual.accountId`      | ID of the account representing Stripe in Actual |
-| `actual.feesCategoryId` | Actual category ID for Stripe fees              |
-| `products`              | Stripe product ID to Actual category ID mapping |
-
-Use IDs rather than product or category names. Multiple Stripe products can map
-to the same Actual category. At least one product mapping is required.
-
-Validation checks YAML syntax, duplicate keys, required fields, identifier
-shapes, and unexpected fields. It does **not** check whether IDs exist in either
-service. Actual account and category IDs must be nonempty; Stripe product IDs
-must start with `prod_`. This example contains illustrative placeholder IDs.
+Version 1 Stripe keys must start with `prod_`. Its preview remains Stripe-only
+and does not require Actual credentials. Existing configuration files are never
+automatically migrated.
 
 `config.yaml` and `config.local.yaml` are gitignored. Keep local financial
 configuration in these files, not in the committed example.
@@ -59,13 +82,14 @@ environment and run:
 npm run dev -- prepare-config
 ```
 
-This creates `config.yaml` with a mapping for every Stripe product, including
-archived products. Product names appear as YAML comments; archived products are
-marked. Stripe does not return deleted products.
+This creates version 2 `config.yaml` with one mapping per distinct Stripe product
+name, including archived products. Stripe IDs appear as YAML comments; archived
+products are marked. Stripe does not return deleted products.
 
-Replace **all placeholder Actual IDs**: the Stripe account ID, fees category ID,
-and each product's category ID. The generated file passes offline validation,
-but its placeholders are not real Actual IDs.
+Replace **all placeholder Actual names**: the Stripe account name, fees group
+and category names, and each product's group and category names. You can instead
+use `actual-category-id` for any category. The generated file passes offline
+validation, but its placeholders do not identify real Actual entities.
 
 Use `--output config.local.yaml` to choose another path. The destination directory
 must already exist. Existing files are never overwritten, and an empty product
@@ -79,6 +103,46 @@ exit code `0` after creating the file, or `1` on failure.
 The CLI does not load `.env` automatically. For a built CLI with credentials in
 `.env`, use `node --env-file=.env dist/cli.js prepare-config`.
 
+## Validate Actual mappings
+
+Use `validate-actual` to check the configured account and category references against
+your Actual budget:
+
+```sh
+npm run build
+node --env-file=.env dist/cli.js validate-actual --config config.yaml
+```
+
+Set these values in `.env` or your environment:
+
+| Variable                     | Meaning                                                                    |
+| ---------------------------- | -------------------------------------------------------------------------- |
+| `ACTUAL_SERVER_URL`          | Actual server URL, such as `http://localhost:5006`                         |
+| `ACTUAL_PASSWORD`            | Password used to sign into the Actual server                               |
+| `ACTUAL_SYNC_ID`             | Budget Settings > Show advanced settings > Sync ID, **not** the account ID |
+| `ACTUAL_ENCRYPTION_PASSWORD` | End-to-end encryption password, if enabled; separate from server password  |
+
+The desktop app normally serves its local server on port **5007**; standalone
+servers normally use **5006**. Use the URL of your running server.
+
+The command resolves version 2 account and group-qualified category names, or
+checks version 1 IDs, including every product mapping and the fees category.
+It reports missing or ambiguous references with their config locations and
+returns exit code `1`. Connection, authentication, download, and
+cleanup failures also return `1`; successful validation returns `0`.
+
+This checks **existence only**: closed accounts and hidden categories still
+exist, while deleted accounts/categories do not. It does not check category
+income/expense suitability, account currency, or Stripe data. `STRIPE_SECRET_KEY`
+is not required. The existing `validate` command remains offline.
+
+The official Actual SDK downloads a local budget copy into a private temporary
+directory, including decrypted data for encrypted budgets. Both this command
+and version 2 preview shut
+down the SDK and removes that directory after success or a handled failure.
+Abrupt process termination can leave a temporary copy. No transaction, account,
+or category mutation methods are called.
+
 ## Preview Stripe activity
 
 ```sh
@@ -86,14 +150,15 @@ npm run build
 cp .env.example .env
 ```
 
-Set `STRIPE_SECRET_KEY` in `.env`, then run:
+Set `STRIPE_SECRET_KEY` in `.env`. For version 2, also set the Actual connection
+values listed above, then run:
 
 ```sh
 node --env-file=.env dist/cli.js preview \
   --config config.yaml --from 2026-01-01 --to 2026-02-01
 ```
 
-Alternatively, supply `STRIPE_SECRET_KEY` through your environment and use
+Alternatively, supply credentials through your environment and use
 `npm run dev -- preview ...` or `npm start -- preview ...`.
 
 The CLI does not load `.env` automatically; `--env-file` above is a Node.js
@@ -105,7 +170,9 @@ during January, funds becoming available, or payouts arriving in your bank.
 
 Prefer a restricted Stripe API key with read-only access to the resources used:
 balance transactions, charges, refunds, invoice payments, invoices and invoice
-lines, and Checkout Sessions and line items. The SDK performs only GET requests.
+lines, and Checkout Sessions and line items. Version 2 also needs Products read
+permission to resolve names to IDs. Configured product names absent from the
+catalogue abort the preview. The Stripe SDK performs only GET requests.
 Permission, authentication, and network failures abort the preview; they never
 become an empty successful result. Stripe requests use API version
 `2026-11-18.endive`, a 30-second request timeout, and up to two retries.
@@ -174,15 +241,11 @@ Exit codes:
 Financial reports are private. The application does not cache or save them;
 protect any output you choose to redirect to a file.
 
-## Credentials for future importing
+## Credentials
 
-Besides `STRIPE_SECRET_KEY`, `.env.example` reserves:
-
-- `ACTUAL_SERVER_URL`
-- `ACTUAL_PASSWORD`
-
-The CLI does not read these Actual connection settings.
-Configuration validation needs no credentials. Keep secrets out of YAML and
+`prepare-config` and `preview` use `STRIPE_SECRET_KEY`. `validate-actual` and
+version 2 `preview` use the Actual connection settings listed above.
+Offline `validate` needs no credentials. Keep secrets out of YAML and
 source control; `.env` files are gitignored except for `.env.example`.
 
 ## Commands
@@ -204,6 +267,7 @@ invalid arguments, unreadable files, or invalid configuration.
 ## Layout
 
 - `src/config.ts`: YAML parsing and validation.
+- `src/actual.ts`: Actual connection, account/category ID checks, and cleanup.
 - `src/prepare-config.ts`: Stripe product discovery and YAML config generation.
 - `src/dates.ts`: UTC date-range validation.
 - `src/stripe.ts`: read-only Stripe retrieval and product resolution.
@@ -211,7 +275,7 @@ invalid arguments, unreadable files, or invalid configuration.
 - `src/cli.ts`: commands, JSON output, and exit codes.
 - `src/*.test.ts`, `src/test/`: synthetic unit and local HTTP integration tests.
 
-The official Stripe SDK is included; the Actual SDK is not. Future importing
+The official Stripe and Actual SDKs are included. Future importing
 must validate Actual IDs, implement persistent deduplication, resolve review
 issues, and map payout transfers before it writes to a live budget. Fixture tests
 do not establish that a live charity account reconciles; inspect a representative

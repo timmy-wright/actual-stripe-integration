@@ -13,6 +13,21 @@ products:
   prod_conference: conference-category-id
 `;
 
+const nameConfig = `
+version: 2
+actual:
+  accountName: Stripe
+  feesCategory:
+    actual-group: Bank Charges
+    actual-category-name: Stripe Fees
+products:
+  Membership:
+    actual-group: Income
+    actual-category-name: Membership
+  Conference:
+    actual-category-id: conference-category-id
+`;
+
 describe('configuration', () => {
   it('loads product mappings and trims identifiers', () => {
     expect(
@@ -31,7 +46,7 @@ describe('configuration', () => {
   });
 
   it.each([
-    ['unsupported version', validConfig.replace('version: 1', 'version: 2')],
+    ['unsupported version', validConfig.replace('version: 1', 'version: 99')],
     [
       'missing account',
       validConfig.replace('  accountId: stripe-account-id', ''),
@@ -53,6 +68,102 @@ describe('configuration', () => {
     ['empty document', ''],
   ])('rejects %s', (_name, source) => {
     expect(() => parseConfig(source)).toThrow(/configuration/i);
+  });
+
+  describe('name-based configuration', () => {
+    it('preserves product names that match JavaScript object properties', () => {
+      const config = parseConfig(
+        nameConfig.replace('  Membership:', '  __proto__:'),
+      );
+      expect(Object.keys(config.products)).toEqual(['__proto__', 'Conference']);
+      expect(config.products['__proto__']).toEqual({
+        'actual-group': 'Income',
+        'actual-category-name': 'Membership',
+      });
+    });
+
+    it('accepts product names with qualified category names or category IDs', () => {
+      expect(parseConfig(nameConfig)).toEqual({
+        version: 2,
+        actual: {
+          accountName: 'Stripe',
+          feesCategory: {
+            'actual-group': 'Bank Charges',
+            'actual-category-name': 'Stripe Fees',
+          },
+        },
+        products: {
+          Membership: {
+            'actual-group': 'Income',
+            'actual-category-name': 'Membership',
+          },
+          Conference: { 'actual-category-id': 'conference-category-id' },
+        },
+      });
+    });
+
+    it('allows an explicit category ID alongside group and category names', () => {
+      expect(
+        parseConfig(
+          nameConfig.replace(
+            'actual-category-name: Membership',
+            'actual-category-name: Membership\n    actual-category-id: membership-category-id',
+          ),
+        ).products.Membership,
+      ).toEqual({
+        'actual-group': 'Income',
+        'actual-category-name': 'Membership',
+        'actual-category-id': 'membership-category-id',
+      });
+    });
+
+    it.each([
+      [
+        'blank account name',
+        nameConfig.replace('accountName: Stripe', 'accountName: "  "'),
+      ],
+      ['blank product name', nameConfig.replace('  Membership:', '  "":')],
+      ['missing group', nameConfig.replace('    actual-group: Income\n', '')],
+      [
+        'missing category name',
+        nameConfig.replace('    actual-category-name: Membership\n', ''),
+      ],
+      [
+        'blank category ID',
+        nameConfig.replace(
+          'actual-category-id: conference-category-id',
+          'actual-category-id: ""',
+        ),
+      ],
+      [
+        'plain category string',
+        nameConfig.replace(
+          '  Membership:\n    actual-group: Income\n    actual-category-name: Membership',
+          '  Membership: Membership',
+        ),
+      ],
+      [
+        'unknown category field',
+        nameConfig.replace(
+          'actual-category-id: conference-category-id',
+          'category-id: conference-category-id',
+        ),
+      ],
+      [
+        'empty products',
+        nameConfig.replace(/products:[\s\S]*/, 'products: {}'),
+      ],
+    ])('rejects %s', (_name, source) => {
+      expect(() => parseConfig(source)).toThrow(/configuration/i);
+    });
+
+    it('rejects duplicate Stripe product-name keys', () => {
+      expect(() =>
+        parseConfig(
+          `${nameConfig}  Membership:\n    actual-category-id: another-id\n`,
+        ),
+      ).toThrow(/YAML/);
+    });
   });
 
   it('rejects malformed YAML without exposing source values', () => {
@@ -79,9 +190,16 @@ describe('configuration', () => {
       new URL('../config.example.yaml', import.meta.url),
     );
     const config = await loadConfig(path);
+    expect(config.version).toBe(2);
     expect(config.products).toEqual({
-      prod_membership: 'membership-category-id',
-      prod_conference: 'conference-category-id',
+      Membership: {
+        'actual-group': 'Income',
+        'actual-category-name': 'Membership',
+      },
+      Conference: {
+        'actual-group': 'Income',
+        'actual-category-name': 'Conference',
+      },
     });
     expect(parseConfig(await readFile(path, 'utf8'))).toEqual(config);
   });

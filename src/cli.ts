@@ -1,25 +1,35 @@
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import Stripe from 'stripe';
-import { loadConfig } from './config.js';
+import { readActualConnection, validateActual } from './actual.js';
+import { type IntegrationConfig, loadConfig } from './config.js';
 import { parseDateRange } from './dates.js';
 import { prepareConfig } from './prepare-config.js';
 import { buildPreview } from './preview.js';
-import { collectMovements, createStripeClient } from './stripe.js';
+import {
+  collectMovements,
+  createStripeClient,
+  listStripeProducts,
+  resolveStripeProducts,
+} from './stripe.js';
 
 const help = `Usage:
   actual-stripe-integration --help
   actual-stripe-integration prepare-config [--output config.yaml]
   actual-stripe-integration validate --config <path>
+  actual-stripe-integration validate-actual --config <path>
   actual-stripe-integration preview --config <path> --from YYYY-MM-DD --to YYYY-MM-DD
 
 validate: Checks YAML mappings offline, without credentials.
-prepare-config: Creates YAML from all Stripe products with placeholder Actual IDs.
-preview: Reads Stripe using STRIPE_SECRET_KEY and prints a JSON report.
+validate-actual: Resolves account/category names or IDs against the Actual budget.
+prepare-config: Creates YAML keyed by Stripe product names with placeholder Actual names.
+preview: Reads Stripe and prints a JSON report; version 2 also resolves Actual names.
 prepare-config and preview require STRIPE_SECRET_KEY.
 Dates are UTC: --from is inclusive and --to is exclusive.
-Exit codes: 0 = resolved, 1 = error, 2 = preview needs review.
-No command connects to Actual or imports transactions.`;
+validate-actual and version 2 preview require ACTUAL_SERVER_URL, ACTUAL_PASSWORD, and ACTUAL_SYNC_ID.
+Encrypted budgets also require ACTUAL_ENCRYPTION_PASSWORD.
+Exit codes: 0 = success, 1 = error, 2 = preview needs review.
+No command imports transactions. Version 1 preview does not connect to Actual.`;
 
 function stripeClientFromEnvironment(): Stripe {
   const secretKey = process.env.STRIPE_SECRET_KEY?.trim();
@@ -29,6 +39,21 @@ function stripeClientFromEnvironment(): Stripe {
     );
   }
   return createStripeClient(secretKey);
+}
+
+async function resolveActualMapping(config: IntegrationConfig) {
+  const result = await validateActual(config, readActualConnection());
+  if (!result.valid) {
+    throw new Error(
+      `Actual configuration invalid:\n${result.issues
+        .map(
+          (issue) =>
+            `${issue.path}: ${issue.kind} ${JSON.stringify(issue.value)} ${issue.reason === 'ambiguous' ? 'is ambiguous' : 'not found'}.`,
+        )
+        .join('\n')}`,
+    );
+  }
+  return result.config;
 }
 
 export async function runCli(args: string[]): Promise<number> {
@@ -80,7 +105,7 @@ export async function runCli(args: string[]): Promise<number> {
       const output = values.output ?? 'config.yaml';
       const count = await prepareConfig(stripeClientFromEnvironment(), output);
       console.log(
-        `Created "${output}" with ${count} product mappings. Replace all placeholder Actual IDs before use.`,
+        `Created "${output}" with ${count} product mappings. Replace all placeholder Actual names before use.`,
       );
       return 0;
     }
@@ -94,11 +119,18 @@ export async function runCli(args: string[]): Promise<number> {
       );
     }
 
-    if (positionals[0] === 'validate') {
+    if (positionals[0] === 'validate' || positionals[0] === 'validate-actual') {
       if (values.from !== undefined || values.to !== undefined) {
         throw new Error('Date options are only supported by preview.');
       }
       const config = await loadConfig(values.config);
+      if (positionals[0] === 'validate-actual') {
+        await resolveActualMapping(config);
+        console.log(
+          'Actual configuration valid: the account and all mapped categories exist. No transactions imported.',
+        );
+        return 0;
+      }
       console.log(
         `Configuration valid: ${Object.keys(config.products).length} product mappings. Offline validation only; no connections or budget changes made.`,
       );
@@ -114,11 +146,15 @@ export async function runCli(args: string[]): Promise<number> {
     }
     const range = parseDateRange(values.from, values.to);
     const config = await loadConfig(values.config);
-    const movements = await collectMovements(
-      stripeClientFromEnvironment(),
-      range,
-    );
-    const report = buildPreview(movements, config, range);
+    const stripe = stripeClientFromEnvironment();
+    const actual =
+      config.version === 2 ? await resolveActualMapping(config) : config;
+    const resolved =
+      actual.version === 2
+        ? resolveStripeProducts(actual, await listStripeProducts(stripe))
+        : actual;
+    const movements = await collectMovements(stripe, range);
+    const report = buildPreview(movements, resolved, range);
     console.log(JSON.stringify(report, null, 2));
     return report.needsReview ? 2 : 0;
   } catch (error) {

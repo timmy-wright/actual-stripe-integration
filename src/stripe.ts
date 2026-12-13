@@ -1,4 +1,6 @@
 import Stripe from 'stripe';
+import type { ResolvedNameConfig } from './actual.js';
+import type { IdConfig } from './config.js';
 import { type DateRange } from './dates.js';
 import {
   type Movement,
@@ -14,6 +16,46 @@ export function createStripeClient(secretKey: string): Stripe {
     maxNetworkRetries: 2,
     telemetry: false,
   });
+}
+
+export type StripeProduct = Pick<Stripe.Product, 'id' | 'name' | 'active'>;
+
+export async function listStripeProducts(
+  stripe: Stripe,
+): Promise<StripeProduct[]> {
+  const products: StripeProduct[] = [];
+  for await (const product of stripe.products.list({ limit: 100 })) {
+    products.push({
+      id: product.id,
+      name: product.name,
+      active: product.active,
+    });
+  }
+  return products;
+}
+
+export function resolveStripeProducts(
+  config: ResolvedNameConfig,
+  products: StripeProduct[],
+): IdConfig {
+  const mappings = new Map<string, string>();
+  const issues: string[] = [];
+  for (const [name, category] of Object.entries(config.products)) {
+    const matches = products.filter((product) => product.name === name);
+    if (matches.length === 0) {
+      issues.push(
+        `products[${JSON.stringify(name)}]: Stripe product name not found.`,
+      );
+    }
+    for (const product of matches) mappings.set(product.id, category);
+  }
+  if (issues.length > 0)
+    throw new Error(`Stripe configuration invalid:\n${issues.join('\n')}`);
+  return {
+    version: 1,
+    actual: config.actual,
+    products: Object.fromEntries(mappings),
+  };
 }
 
 function objectId(

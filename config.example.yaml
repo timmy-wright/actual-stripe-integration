@@ -1,7 +1,13 @@
-version: 1
+version: 2
 actual:
-  accountId: stripe-account-id
-  feesCategoryId: stripe-fees-category-id
+  accountName: Stripe
+  feesCategory:
+    actual-group: Bank Charges
+    actual-category-name: Stripe Fees
 products:
-  prod_membership: membership-category-id
-  prod_conference: conference-category-id
+  Membership:
+    actual-group: Income
+    actual-category-name: Membership
+  Conference:
+    actual-group: Income
+    actual-category-name: Conference

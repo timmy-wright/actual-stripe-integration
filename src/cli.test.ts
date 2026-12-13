@@ -9,7 +9,7 @@ import * as stripeAdapter from './stripe.js';
 import { balance, createStripeFixture, page } from './test/stripe-fixture.js';
 
 const configPath = fileURLToPath(
-  new URL('../config.example.yaml', import.meta.url),
+  new URL('./test/config-v1.yaml', import.meta.url),
 );
 const previewArgs = [
   'preview',
@@ -49,7 +49,7 @@ describe('CLI', () => {
 
   it('validates the example offline and reports that no connection was made', async () => {
     const path = fileURLToPath(
-      new URL('../config.example.yaml', import.meta.url),
+      new URL('./test/config-v1.yaml', import.meta.url),
     );
     expect(await runCli(['validate', '--config', path])).toBe(0);
     expect(stdout.join('\n')).toMatch(/2 product mappings/);
@@ -239,7 +239,10 @@ describe('CLI', () => {
       );
       expect(await runCli(['prepare-config', '--output', output])).toBe(0);
       expect(parseConfig(await readFile(output, 'utf8')).products).toEqual({
-        prod_member: 'replace-with-actual-category-id',
+        Membership: {
+          'actual-group': 'replace-with-actual-group-name',
+          'actual-category-name': 'replace-with-actual-category-name',
+        },
       });
       expect(stdout.join(' ')).toContain(output);
       expect(stdout.join(' ')).toMatch(/replace.*placeholder/i);
