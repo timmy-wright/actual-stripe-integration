@@ -250,8 +250,12 @@ describe('payout validation CLI', () => {
       status: 'valid',
       allocationComplete: true,
       expectedCategories: [
-        { categoryId: 'conference-category-id', amount: 15000 },
-        { categoryId: 'stripe-fees-category-id', amount: -465 },
+        { categoryGroup: 'Income', categoryName: 'Conference', amount: 15000 },
+        {
+          categoryGroup: 'Bank Charges',
+          categoryName: 'Stripe Fees',
+          amount: -465,
+        },
       ],
     });
   });
@@ -373,15 +377,21 @@ describe('payout validation CLI', () => {
           actualTransactionId: 'actual_deposit',
           expectedAmount: 14535,
           actualAmount: 14535,
-          expectedCategories: [
-            { categoryId: 'conference-category-id', amount: 10000 },
-            { categoryId: 'membership-category-id', amount: 5000 },
-            { categoryId: 'stripe-fees-category-id', amount: -465 },
-          ],
           issues: [],
         },
       ],
     });
+    const categoryTotals = [
+      { categoryGroup: 'Income', categoryName: 'Conference', amount: 10000 },
+      { categoryGroup: 'Income', categoryName: 'Membership', amount: 5000 },
+      {
+        categoryGroup: 'Bank Charges',
+        categoryName: 'Stripe Fees',
+        amount: -465,
+      },
+    ];
+    expect(result.report.payouts[0].expectedCategories).toEqual(categoryTotals);
+    expect(result.report.payouts[0].actualCategories).toEqual(categoryTotals);
     expect(
       result.requests
         .find((url) => url.pathname === '/v1/payouts')
@@ -525,6 +535,113 @@ describe('payout validation CLI', () => {
     expect(result.code).toBe(2);
     expect(result.report.payouts[0].actualTransactionId).toBe('actual_deposit');
     expect(result.report.payouts[0].issues.length).toBeGreaterThan(0);
+  });
+
+  it('shows group and category names when payout coding differs', async () => {
+    sdk.getTransactions.mockResolvedValue([
+      deposit({
+        subtransactions: deposit().subtransactions.map((line) =>
+          line.category === 'conference-category-id'
+            ? { ...line, category: 'membership-category-id' }
+            : line,
+        ),
+      }),
+    ]);
+    const result = await audit();
+    expect(result.code).toBe(2);
+    expect(result.report.payouts[0].expectedCategories).toContainEqual({
+      categoryGroup: 'Income',
+      categoryName: 'Conference',
+      amount: 10000,
+    });
+    expect(result.report.payouts[0].actualCategories).toEqual([
+      { categoryGroup: 'Income', categoryName: 'Membership', amount: 15000 },
+      {
+        categoryGroup: 'Bank Charges',
+        categoryName: 'Stripe Fees',
+        amount: -465,
+      },
+    ]);
+    expect(result.report.payouts[0].issues).toContain(
+      'Actual category totals differ from the expected Stripe allocation.',
+    );
+  });
+
+  it('still compares category IDs when different categories have identical display names', async () => {
+    const categories = await sdk.getCategories();
+    const membership = categories.find(
+      (category) => category.id === 'membership-category-id',
+    );
+    assert.ok(membership);
+    sdk.getCategories.mockResolvedValue([
+      ...categories,
+      { ...membership, id: 'membership-copy-id' },
+    ]);
+    sdk.getTransactions.mockResolvedValue([
+      deposit({
+        subtransactions: deposit().subtransactions.map((line) =>
+          line.category === 'membership-category-id'
+            ? { ...line, category: 'membership-copy-id' }
+            : line,
+        ),
+      }),
+    ]);
+    const result = await audit(
+      {},
+      [],
+      payoutArgs.map((arg) => (arg === namedConfigPath ? configPath : arg)),
+    );
+    expect(result.code).toBe(2);
+    expect(result.report.payouts[0].expectedCategories).toEqual(
+      result.report.payouts[0].actualCategories,
+    );
+    expect(result.report.payouts[0].issues).toContain(
+      'Actual category totals differ from the expected Stripe allocation.',
+    );
+  });
+
+  it('flags missing Actual categories instead of silently inventing display names', async () => {
+    sdk.getTransactions.mockResolvedValue([
+      deposit({
+        subtransactions: deposit().subtransactions.map((line) =>
+          line.category === 'membership-category-id'
+            ? { ...line, category: 'missing-category-id' }
+            : line,
+        ),
+      }),
+    ]);
+    const result = await audit();
+    expect(result.code).toBe(2);
+    expect(result.report.payouts[0].actualCategories).toContainEqual({
+      categoryGroup: null,
+      categoryName: null,
+      amount: 5000,
+    });
+    expect(result.report.payouts[0].issues.join(' ')).toMatch(
+      /missing-category-id.*not found/i,
+    );
+  });
+
+  it('loads category groups for version 1 payouts and flags missing groups', async () => {
+    sdk.getTransactions.mockResolvedValue([deposit()]);
+    sdk.getCategoryGroups.mockResolvedValue([]);
+    const result = await audit(
+      {},
+      [],
+      payoutArgs.map((arg) => (arg === namedConfigPath ? configPath : arg)),
+    );
+    expect(result.code).toBe(2);
+    expect(result.report.payouts[0].actualCategories).toContainEqual({
+      categoryGroup: null,
+      categoryName: 'Membership',
+      amount: 5000,
+    });
+    expect(result.report.payouts[0].issues.join(' ')).toMatch(
+      /category group.*income.*not found/i,
+    );
+    expect(result.report.payouts[0].issues).not.toContain(
+      'Actual category totals differ from the expected Stripe allocation.',
+    );
   });
 
   it.each([

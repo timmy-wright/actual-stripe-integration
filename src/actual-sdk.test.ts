@@ -210,12 +210,18 @@ it('validates a real SDK budget, including hidden/closed entities and deleted re
         status: 'valid',
         matchMethod: 'payout-id',
         actualAmount: 14535,
-        actualCategories: [
-          { categoryId: feesCategoryId, amount: -465 },
-          { categoryId: hiddenCategoryId, amount: 15000 },
-        ].sort((left, right) =>
-          left.categoryId.localeCompare(right.categoryId),
-        ),
+        actualCategories: expect.arrayContaining([
+          {
+            categoryGroup: 'Synthetic categories',
+            categoryName: 'Fees',
+            amount: -465,
+          },
+          {
+            categoryGroup: 'Synthetic categories',
+            categoryName: 'Hidden membership',
+            amount: 15000,
+          },
+        ]),
       });
     } finally {
       await stripe.close();

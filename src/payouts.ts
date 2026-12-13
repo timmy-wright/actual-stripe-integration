@@ -199,6 +199,30 @@ export function buildPayoutReport(
   currency: string,
   dateToleranceDays: number,
 ) {
+  const categories = new Map(
+    actual.categories.map((category) => [category.id, category]),
+  );
+  const groups = new Map(
+    actual.categoryGroups.map((group) => [group.id, group]),
+  );
+  function displayCategories(totals: CategoryTotal[], issues: string[]) {
+    return totals.map(({ categoryId, amount }) => {
+      const category = categories.get(categoryId);
+      const group = category ? groups.get(category.group_id) : undefined;
+      let issue: string | undefined;
+      if (!category) {
+        issue = `Actual category ${JSON.stringify(categoryId)} not found; group and name are unavailable.`;
+      } else if (!group) {
+        issue = `Actual category group ${JSON.stringify(category.group_id)} not found for category ${JSON.stringify(category.name)}.`;
+      }
+      if (issue && !issues.includes(issue)) issues.push(issue);
+      return {
+        categoryGroup: group?.name ?? null,
+        categoryName: category?.name ?? null,
+        amount,
+      };
+    });
+  }
   const payees = new Map(actual.payees.map((payee) => [payee.id, payee.name]));
   const candidates: Candidate[] = actual.transactions
     .filter(
@@ -336,6 +360,14 @@ export function buildPayoutReport(
           'Actual category totals differ from the expected Stripe allocation.',
         );
     }
+    const displayedExpectedCategories = displayCategories(
+      expectedCategories,
+      issues,
+    );
+    const displayedActualCategories = displayCategories(
+      actualCategories,
+      issues,
+    );
     return {
       payoutId: batch.payout.id,
       arrivalDate: new Date(batch.payout.arrival_date * 1000)
@@ -351,9 +383,9 @@ export function buildPayoutReport(
       actualTransactionId: transaction?.id ?? null,
       expectedAmount: batch.payout.amount,
       actualAmount: transaction?.amount ?? null,
-      expectedCategories,
+      expectedCategories: displayedExpectedCategories,
       allocationComplete,
-      actualCategories,
+      actualCategories: displayedActualCategories,
       issues,
     };
   });

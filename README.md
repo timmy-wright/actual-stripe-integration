@@ -239,6 +239,10 @@ not silently skipped or marked correct.
 The command prints one JSON report with payout and matched Actual transaction
 IDs, candidate IDs, matching methods, expected and actual category totals,
 amounts, and issues. Amounts are integer hundredths of the indicated currency.
+Entries in `expectedCategories` and `actualCategories` contain `categoryGroup`,
+`categoryName`, and `amount`, using Actual's current names. Comparisons still use
+category IDs internally. Unavailable names are `null`, with explicit review
+issues for missing category/group references.
 `allocationComplete` indicates whether the Stripe allocation is fully resolved
 and reconciled. When false, expected category totals may be partial, and Actual
 category totals are not reported as incorrect on that incomplete basis.

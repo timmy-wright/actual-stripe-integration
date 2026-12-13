@@ -257,20 +257,29 @@ export type ActualPayoutData =
       issues: [];
       transactions: ActualTransaction[];
       payees: Awaited<ReturnType<ActualSdk['getPayees']>>;
+      categories: APICategoryEntity[];
+      categoryGroups: APICategoryGroupEntity[];
     };
 
 async function readReferences(api: ActualSdk, config: IntegrationConfig) {
   const accounts = await api.getAccounts();
   const categories = await api.getCategories();
   const groups = config.version !== 1 ? await api.getCategoryGroups() : [];
-  return resolveReferences(config, accounts, categories, groups);
+  return {
+    result: resolveReferences(config, accounts, categories, groups),
+    categories,
+    groups,
+  };
 }
 
 export async function validateActual(
   config: IntegrationConfig,
   connection: ActualConnection,
 ): Promise<ActualValidationResult> {
-  return withActualBudget(connection, (api) => readReferences(api, config));
+  return withActualBudget(
+    connection,
+    async (api) => (await readReferences(api, config)).result,
+  );
 }
 
 export async function readActualPayoutData(
@@ -279,15 +288,17 @@ export async function readActualPayoutData(
   range: { from: string; to: string },
 ): Promise<ActualPayoutData> {
   return withActualBudget(connection, async (api) => {
-    const result = await readReferences(api, config);
+    const { result, categories, groups } = await readReferences(api, config);
     if (!result.valid) return result;
+    const categoryGroups =
+      config.version === 1 ? await api.getCategoryGroups() : groups;
     const transactions = await api.getTransactions(
       result.config.actual.accountId,
       range.from,
       range.to,
     );
     const payees = await api.getPayees();
-    return { ...result, transactions, payees };
+    return { ...result, transactions, payees, categories, categoryGroups };
   });
 }
 
