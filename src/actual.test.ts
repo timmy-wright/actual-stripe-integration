@@ -8,6 +8,7 @@ import {
   readActualPayoutData,
   validateActual,
 } from './actual.js';
+import type { ActualTransaction } from './actual.js';
 import { runCli } from './cli.js';
 import { parseDateRange } from './dates.js';
 import { collectPayouts, payoutSearchRange } from './payouts.js';
@@ -265,10 +266,10 @@ describe('category fix planning', () => {
     });
     sdk.getTransactions.mockResolvedValue([transaction]);
     expect(
-      (await plan()).proposals.map((proposal) => [
-        proposal.partId,
-        proposal.to.categoryId,
-      ]),
+      (await plan()).proposals.map((proposal) => {
+        assert.ok(proposal.ruleId === 'split-part-category');
+        return [proposal.partId, proposal.to.categoryId];
+      }),
     ).toEqual([
       ['actual_member', 'membership-category-id'],
       ['actual_conference', 'conference-category-id'],
@@ -286,13 +287,9 @@ describe('category fix planning', () => {
     'ambiguous',
     'conflicting-reference',
     'duplicate-child',
-    'split-total',
     'deposit-amount',
     'transfer',
-    'unsplit',
     'missing',
-    'unmatched-amount',
-    'missing-category',
     'missing-group',
     'transfer-payee',
     'invalid-child',
@@ -309,22 +306,9 @@ describe('category fix planning', () => {
       assert.ok(conference);
       conference.id = member.id;
     }
-    if (scenario === 'split-total') member.amount += 1;
     if (scenario === 'deposit-amount') transaction.amount += 1;
     if (scenario === 'transfer')
       Object.assign(member, { transfer_id: 'transfer_fixture' });
-    if (scenario === 'unsplit')
-      Object.assign(transaction, {
-        is_parent: false,
-        subtransactions: undefined,
-      });
-    if (scenario === 'unmatched-amount') {
-      member.amount += 1;
-      const conference = transaction.subtransactions[1];
-      assert.ok(conference);
-      conference.amount -= 1;
-    }
-    if (scenario === 'missing-category') member.category = 'deleted_category';
     if (scenario === 'missing-group')
       sdk.getCategoryGroups.mockResolvedValue([]);
     if (scenario === 'transfer-payee') {
@@ -357,7 +341,7 @@ describe('category fix planning', () => {
     expect((await plan({ noCheckout: true })).proposals).toEqual([]);
   });
 
-  it('does not choose between categories with equal expected amounts', async () => {
+  it('can rebuild equal-amount categories without guessing which old part belongs to each', async () => {
     const transaction = deposit();
     transaction.subtransactions.forEach((part) => {
       if (part.amount > 0) {
@@ -366,16 +350,20 @@ describe('category fix planning', () => {
       }
     });
     sdk.getTransactions.mockResolvedValue([transaction]);
+    const result = await plan({
+      checkoutLines: [
+        checkoutLine('li_member', 'prod_membership', 7500),
+        checkoutLine('li_conference', 'prod_conference', 7500),
+      ],
+    });
+    const proposal = result.proposals[0];
+    expect(proposal?.ruleId).toBe('payout-split-allocation');
+    assert.ok(proposal?.ruleId === 'payout-split-allocation');
     expect(
-      (
-        await plan({
-          checkoutLines: [
-            checkoutLine('li_member', 'prod_membership', 7500),
-            checkoutLine('li_conference', 'prod_conference', 7500),
-          ],
-        })
-      ).proposals,
-    ).toEqual([]);
+      proposal.to.parts
+        .filter((part) => part.amount === 7500)
+        .map((part) => part.partId),
+    ).toEqual([null, null]);
   });
 
   it('compares category IDs even when display names are identical', async () => {
@@ -392,9 +380,9 @@ describe('category fix planning', () => {
     assert.ok(part);
     part.category = 'conference-category-id';
     sdk.getTransactions.mockResolvedValue([transaction]);
-    expect((await plan()).proposals[0]?.to.categoryId).toBe(
-      'membership-category-id',
-    );
+    const proposal = (await plan()).proposals[0];
+    assert.ok(proposal?.ruleId === 'split-part-category');
+    expect(proposal.to.categoryId).toBe('membership-category-id');
   });
 
   it('does not fix foreign-currency ledger entries', async () => {
@@ -406,6 +394,215 @@ describe('category fix planning', () => {
     expect(
       (await plan({ balances: [balance({ currency: 'aud' })] })).proposals,
     ).toEqual([]);
+  });
+});
+
+describe('full matched-transaction allocation repairs', () => {
+  let remote: ActualTransaction;
+  beforeEach(() => {
+    remote = deposit();
+    sdk.getTransactions.mockImplementation(async () =>
+      structuredClone([remote]),
+    );
+    sdk.updateTransaction.mockImplementation(async (id, fields) => {
+      if (id === remote.id) {
+        Object.assign(remote, fields);
+        if (fields.subtransactions) {
+          remote.is_parent = true;
+          remote.error = null;
+          remote.subtransactions = fields.subtransactions.map((part) => ({
+            ...part,
+            account: remote.account,
+            date: remote.date,
+            is_child: true,
+            parent_id: remote.id,
+          }));
+        }
+      } else {
+        const part = remote.subtransactions?.find((part) => part.id === id);
+        assert.ok(part);
+        Object.assign(part, fields);
+      }
+      return [];
+    });
+  });
+
+  async function plan() {
+    const { actual, context } = await payoutFixFixture();
+    return (await import('./fix-rules.js')).planPayoutFixes(context, actual);
+  }
+  async function fix(
+    confirm: (
+      proposal: import('./fix-rules.js').FixProposal,
+    ) => Promise<import('./fix-rules.js').FixDecision>,
+  ) {
+    const { context, referenceConfig } = await payoutFixFixture();
+    return (await import('./fixes.js')).runPayoutFixes({
+      config,
+      connection,
+      context,
+      referenceConfig,
+      confirm,
+      progress: () => {},
+    });
+  }
+
+  it.each([
+    'amounts',
+    'unbalanced',
+    'missing-part',
+    'extra-part',
+    'unsplit',
+    'missing-category',
+  ])(
+    'repairs the complete allocation without changing the bank total: %s',
+    async (scenario) => {
+      const member = remote.subtransactions?.[0];
+      const conference = remote.subtransactions?.[1];
+      assert.ok(member && conference);
+      Object.assign(remote, {
+        notes: 'Keep bank note',
+        payee: 'bank_payee',
+        imported_id: 'bank_reference',
+        cleared: true,
+        reconciled: true,
+      });
+      remote.subtransactions?.forEach((part) => {
+        part.payee = 'bank_payee';
+      });
+      sdk.getPayees.mockResolvedValue([{ id: 'bank_payee', name: 'Stripe' }]);
+      member.notes = 'Keep membership note';
+      conference.notes = 'Keep conference note';
+      if (scenario === 'amounts') {
+        member.amount = 6000;
+        conference.amount = 9000;
+      }
+      if (scenario === 'unbalanced') member.amount = 6000;
+      if (scenario === 'missing-part') remote.subtransactions?.pop();
+      if (scenario === 'extra-part')
+        remote.subtransactions?.push({
+          ...member,
+          id: 'extra_part',
+          amount: 1000,
+          notes: 'Removed part note',
+        });
+      if (scenario === 'unsplit') {
+        remote.is_parent = false;
+        delete remote.subtransactions;
+        remote.category = 'membership-category-id';
+      }
+      if (scenario === 'missing-category') member.category = 'deleted_category';
+      const before = structuredClone(remote);
+      const confirm = vi.fn(async () => 'yes' as const);
+      const result = await fix(confirm);
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(result.report.needsReview).toBe(false);
+      expect(remote).toMatchObject({
+        id: before.id,
+        amount: 14535,
+        date: before.date,
+        account: before.account,
+        notes: 'Keep bank note',
+        payee: 'bank_payee',
+        imported_id: 'bank_reference',
+        cleared: true,
+        reconciled: true,
+        is_parent: true,
+      });
+      expect(
+        remote.subtransactions
+          ?.map((part) => [part.category, part.amount])
+          .sort(),
+      ).toEqual([
+        ['conference-category-id', 10000],
+        ['membership-category-id', 5000],
+        ['stripe-fees-category-id', -465],
+      ]);
+      if (scenario !== 'unsplit') {
+        expect(
+          remote.subtransactions?.find((part) => part.id === 'actual_member')
+            ?.notes,
+        ).toBe('Keep membership note');
+        expect(
+          remote.subtransactions?.find(
+            (part) => part.id === 'actual_conference',
+          )?.notes,
+        ).toBe('Keep conference note');
+      }
+      expect(result.fixes.changes[0]?.ruleId).toBe('payout-split-allocation');
+      expect(sdk.updateTransaction).toHaveBeenCalledTimes(1);
+      expect(sdk.updateTransaction.mock.calls[0]?.[0]).toBe('actual_deposit');
+      expect(sdk.updateTransaction.mock.calls[0]?.[1]).not.toHaveProperty(
+        'amount',
+      );
+    },
+  );
+
+  it('preserves the full transaction when its structural repair is declined', async () => {
+    remote.is_parent = false;
+    delete remote.subtransactions;
+    const before = structuredClone(remote);
+    const result = await fix(async () => 'no');
+    expect(remote).toEqual(before);
+    expect(result.report.needsReview).toBe(true);
+    expect(result.fixes.changes[0]?.status).toBe('declined');
+    expect(sdk.updateTransaction).not.toHaveBeenCalled();
+  });
+
+  it('shows removed parts and their notes before a merge', async () => {
+    const member = remote.subtransactions?.[0];
+    assert.ok(member);
+    member.amount = 2000;
+    remote.subtransactions?.push({
+      ...member,
+      id: 'old_extra',
+      amount: 2000,
+      notes: 'Private old note',
+    });
+    const result = await plan();
+    const proposal = result.proposals[0];
+    assert.ok(proposal?.ruleId === 'payout-split-allocation');
+    expect(proposal.from.parts).toContainEqual(
+      expect.objectContaining({
+        partId: 'old_extra',
+        notes: 'Private old note',
+      }),
+    );
+    expect(proposal.to.parts.some((part) => part.partId === 'old_extra')).toBe(
+      false,
+    );
+  });
+
+  it('does not repair a deposit whose total differs from Stripe', async () => {
+    remote.amount += 1;
+    expect((await plan()).proposals).toEqual([]);
+    expect(sdk.updateTransaction).not.toHaveBeenCalled();
+  });
+
+  it('rejects a structural proposal if notes change while the user confirms', async () => {
+    remote.is_parent = false;
+    delete remote.subtransactions;
+    const result = await fix(async () => {
+      remote.notes = 'Concurrent change';
+      return 'yes';
+    });
+    expect(sdk.updateTransaction).not.toHaveBeenCalled();
+    expect(result.fixes.changes[0]?.status).toBe('stale');
+  });
+
+  it('retains the recovery copy if a structural update changes the deposit total', async () => {
+    remote.is_parent = false;
+    delete remote.subtransactions;
+    const update = sdk.updateTransaction.getMockImplementation();
+    assert.ok(update);
+    sdk.updateTransaction.mockImplementation(async (id, fields) => {
+      await update(id, fields);
+      remote.amount += 1;
+      return [];
+    });
+    await expect(fix(async () => 'yes')).rejects.toThrow(/unverified/);
+    assert.ok(directory);
+    await expect(access(directory)).resolves.toBeUndefined();
   });
 });
 
@@ -708,11 +905,11 @@ describe('payout validation CLI', () => {
     }
   }
 
-  describe('interactive category fixes', () => {
+  describe('interactive payout fixes', () => {
     let remote: ReturnType<typeof deposit>;
     let confirm: import('vitest').Mock<
       (
-        proposal: import('./fix-rules.js').CategoryFixProposal,
+        proposal: import('./fix-rules.js').FixProposal,
       ) => Promise<import('./fix-rules.js').FixDecision>
     >;
     let close: import('vitest').Mock<() => void>;
@@ -725,6 +922,18 @@ describe('payout validation CLI', () => {
         structuredClone([remote]),
       );
       sdk.updateTransaction.mockImplementation(async (id, fields) => {
+        if (id === remote.id && fields.subtransactions) {
+          Object.assign(remote, fields, { is_parent: true, error: null });
+          remote.subtransactions = fields.subtransactions.map((part) => ({
+            ...part,
+            category: part.category ?? '',
+            account: remote.account,
+            date: remote.date,
+            is_child: true,
+            parent_id: remote.id,
+          }));
+          return [];
+        }
         const part = remote.subtransactions.find((part) => part.id === id);
         assert.ok(part);
         Object.assign(part, fields);
@@ -784,6 +993,64 @@ describe('payout validation CLI', () => {
         expect(result.report.fixes.cancelled).toBe(decision === 'quit');
         expect(sdk.updateTransaction).not.toHaveBeenCalled();
         expect(close).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each([false, true])(
+      'reports a complete split repair (human: %s)',
+      async (human) => {
+        const member = remote.subtransactions[0];
+        const conference = remote.subtransactions[1];
+        assert.ok(member && conference);
+        member.category = 'membership-category-id';
+        member.amount = 6000;
+        conference.amount = 9000;
+        const result = await audit({}, [
+          '--fix',
+          ...(human ? ['--human-output'] : []),
+        ]);
+        expect(result.code).toBe(0);
+        expect(remote.amount).toBe(14535);
+        expect(
+          remote.subtransactions.find((part) => part.id === member.id)?.amount,
+        ).toBe(5000);
+        expect(confirm).toHaveBeenCalledOnce();
+        if (human) {
+          expect(stdout[0]).toContain('1 applied');
+          expect(stdout[0]).toContain('passed validation');
+        } else {
+          expect(result.report.fixes.changes).toMatchObject([
+            {
+              ruleId: 'payout-split-allocation',
+              status: 'applied',
+              partId: null,
+              to: {
+                parts: [
+                  {
+                    partId: 'actual_member',
+                    amount: 5000,
+                    category: { categoryName: 'Membership' },
+                  },
+                  {
+                    partId: 'actual_conference',
+                    amount: 10000,
+                    category: { categoryName: 'Conference' },
+                  },
+                  {
+                    partId: 'actual_fee',
+                    amount: -465,
+                    category: { categoryName: 'Stripe Fees' },
+                  },
+                ],
+              },
+            },
+          ]);
+          const change = result.report.fixes.changes[0];
+          expect(change).not.toHaveProperty('snapshot');
+          expect(
+            change.to.parts.every((part: object) => !('categoryId' in part)),
+          ).toBe(true);
+        }
       },
     );
 

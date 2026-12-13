@@ -3,7 +3,7 @@
 TypeScript CLI for previewing Stripe activity and validating categorised Actual
 Budget entries. Receipts are mapped by Stripe product or configured application
 and event metadata; recorded Stripe fees are shown separately. Commands are
-read-only by default; `validate-payouts --fix` offers confirmed category changes.
+read-only by default; `validate-payouts --fix` offers confirmed category and split repairs.
 
 **No command imports transactions.** `validate-actual`, `validate-payouts`, and version 2/3 `preview`
 read Actual accounts, category groups, and categories. The preview is a
@@ -281,10 +281,11 @@ The temporary budget is removed after success or a handled read-only failure;
 abrupt termination can leave a temporary copy. Reports contain private financial
 information.
 
-### Confirm category fixes
+### Confirm payout allocation fixes
 
-Add `--fix` to offer category changes for existing split parts, including
-uncategorised parts:
+Add `--fix` to repair categories, split amounts, and split structure for matched
+deposits, including uncategorised or unsplit deposits. The bank deposit total
+always stays unchanged:
 
 ```sh
 node --env-file=.env dist/cli.js validate-payouts \
@@ -292,24 +293,32 @@ node --env-file=.env dist/cli.js validate-payouts \
   --from 2026-01-05 --to 2026-01-06 --human-output --fix
 ```
 
-Each prompt identifies the payout/date, matching method, Actual transaction
-and part IDs, amount, and current and proposed category group/name. Enter
+Each prompt identifies the payout/date, matching method, Actual transaction,
+amounts, and current and proposed category groups/names. Category-only changes
+are confirmed per part. Amount or structure repairs show the complete before/after
+split and require one confirmation for the whole transaction. The preview
+includes part notes and payees and warns about removed parts and their metadata.
+Enter
 `yes` to apply that change, `no` or an empty answer to decline, or `quit`
 to stop. EOF and Ctrl-C stop further proposals. Previously confirmed changes
 are not rolled back. Interactive stdin and stderr are required; there is no
 confirmation-bypass flag.
 
-The first rule requires a unique payout-ID or supported bank-reference match;
-amount/date-only matches cannot be fixed. The Stripe allocation must be complete,
-and deposit and split amounts must already reconcile. A part's signed amount
-must identify exactly one expected category total. The complete proposed set
-must reconcile before any changes are offered. Ambiguous amounts, unsupported
-allocations, transfers, invalid references, and changes requiring different
-amounts or split structure are left for manual review.
+Both rules require a unique payout-ID or supported bank-reference match;
+amount/date-only matches cannot be fixed. The Stripe allocation must be complete
+and reconcile to the existing deposit total. The first rule changes only
+categories when exact signed part amounts identify unambiguous targets.
+Otherwise, the allocation rule rebuilds the split with one part per expected
+category, correcting amounts and adding or removing parts as needed. It reuses
+existing parts where possible, preserving their IDs, notes, and payees.
+Already-valid transactions are not normalised. Unsupported allocations,
+transfers, invalid split identities, missing expected category references, and
+deposits whose totals differ from Stripe remain for manual review.
 
-Only the selected category field changes. The command never creates/deletes
-parts or transactions, changes money, or writes to Stripe. It syncs and checks
-fresh Actual state after confirmation, then verifies and syncs each change.
+The deposit ID, amount, account, date, payee, notes, import references, and
+cleared/reconciled state are preserved. No deposits are created or deleted,
+and nothing is written to Stripe. The command syncs and checks fresh Actual
+state after confirmation, then verifies and syncs each repair.
 Avoid editing these deposits while it runs: the SDK has no atomic
 compare-and-swap protection against concurrent edits. Stale proposals are
 skipped rather than applied to changed data.

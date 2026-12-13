@@ -455,3 +455,192 @@ it('persists a category-only split-child update without changing its parent or s
     }
   }
 }, 30_000);
+
+it.each(['resize', 'add-remove', 'unsplit', 'blank-child-payee'])(
+  'repairs real SDK split structure and preserves the bank total through reopen: %s',
+  async (scenario) => {
+    const seedDirectory = await mkdtemp(
+      join(tmpdir(), 'actual-stripe-structure-test-'),
+    );
+    const reopenDirectory = await mkdtemp(
+      join(tmpdir(), 'actual-stripe-structure-reopen-'),
+    );
+    const directories = new Set([seedDirectory, reopenDirectory]);
+    const knownDirectories = new Set(fixture.directories);
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(
+        new Error('SDK fixture must not make network requests'),
+      );
+    let restoreSync: (() => void) | undefined;
+    try {
+      await api.init({ dataDir: seedDirectory, verbose: false });
+      let accountId = '';
+      let membership = '';
+      let fees = '';
+      let bankPayee = '';
+      await api.runImport('Synthetic structure budget', async () => {
+        accountId = await api.createAccount({ name: 'Stripe' }, 0);
+        const group = await api.createCategoryGroup({
+          name: 'Synthetic structure categories',
+        });
+        membership = await api.createCategory({
+          name: 'Membership',
+          group_id: group,
+        });
+        fees = await api.createCategory({ name: 'Fees', group_id: group });
+        bankPayee = await api.createPayee({ name: 'Synthetic Stripe' });
+        await api.addTransactions(
+          accountId,
+          [
+            {
+              date: '2026-01-05',
+              amount: 9500,
+              notes: 'Keep parent note',
+              imported_id: 'synthetic-bank-reference',
+              payee: bankPayee,
+              cleared: true,
+              ...(scenario === 'unsplit'
+                ? { category: membership }
+                : {
+                    subtransactions:
+                      scenario === 'resize'
+                        ? [
+                            {
+                              amount: 9000,
+                              category: membership,
+                              notes: 'Keep child note',
+                            },
+                            { amount: 500, category: fees },
+                          ]
+                        : [
+                            {
+                              amount: 5000,
+                              category: membership,
+                              notes: 'Keep child note',
+                            },
+                            {
+                              amount: 4500,
+                              category: membership,
+                              notes: 'Remove child note',
+                            },
+                          ],
+                  }),
+            },
+          ],
+          { runTransfers: false, learnCategories: false },
+        );
+        const transaction = (
+          await api.getTransactions(accountId, '2026-01-05', '2026-01-05')
+        )[0];
+        assert.ok(transaction);
+        await api.updateTransaction(transaction.id, { reconciled: true });
+        if (scenario === 'blank-child-payee') {
+          const member = transaction.subtransactions?.[0];
+          assert.ok(member);
+          await api.updateTransaction(member.id, { payee: null });
+        }
+      });
+      fixture.budget = await api.exportBudget();
+      await api.shutdown();
+      const sync = vi.spyOn(api, 'sync').mockResolvedValue(undefined);
+      restoreSync = () => sync.mockRestore();
+      let changedBudget: Uint8Array = new Uint8Array();
+      const result = await withActualPayoutSession(
+        {
+          version: 1,
+          actual: { accountId, feesCategoryId: fees },
+          products: { prod_membership: membership },
+        },
+        {
+          serverURL: 'https://unused.example.test',
+          password: 'synthetic-password',
+          syncId: 'synthetic-budget-sync-id',
+        },
+        { from: '2026-01-05', to: '2026-01-05' },
+        async (session) => {
+          const data = await session.read();
+          assert.ok(data.valid);
+          const transaction = data.transactions[0];
+          assert.ok(transaction);
+          if (scenario === 'blank-child-payee')
+            expect(transaction.subtransactions?.[0]?.payee).toBeNull();
+          const result = await session.applySplit({
+            expectedTransaction: transaction,
+            parts: [
+              {
+                partId: transaction.subtransactions?.[0]?.id ?? null,
+                amount: 10000,
+                categoryId: membership,
+              },
+              {
+                partId:
+                  scenario === 'resize'
+                    ? (transaction.subtransactions?.[1]?.id ?? null)
+                    : null,
+                amount: -500,
+                categoryId: fees,
+              },
+            ],
+          });
+          changedBudget = await api.exportBudget();
+          return result;
+        },
+      );
+      expect(result.status).toBe('applied');
+      const transaction = result.data.transactions[0];
+      expect(transaction).toMatchObject({
+        amount: 9500,
+        notes: 'Keep parent note',
+        imported_id: 'synthetic-bank-reference',
+        payee: bankPayee,
+        cleared: true,
+        reconciled: true,
+        is_parent: true,
+      });
+      expect(
+        transaction?.subtransactions
+          ?.map((part) => [part.category, part.amount])
+          .sort(),
+      ).toEqual(
+        [
+          [membership, 10000],
+          [fees, -500],
+        ].sort(),
+      );
+      if (scenario !== 'unsplit')
+        expect(
+          transaction?.subtransactions?.find(
+            (part) => part.category === membership,
+          )?.notes,
+        ).toBe('Keep child note');
+      if (scenario === 'blank-child-payee')
+        expect(
+          transaction?.subtransactions?.find(
+            (part) => part.category === membership,
+          )?.payee,
+        ).toBeNull();
+      await api.init({ dataDir: reopenDirectory, verbose: false });
+      await api.importBudget(changedBudget);
+      expect(
+        (await api.getTransactions(accountId, '2026-01-05', '2026-01-05'))[0],
+      ).toEqual(transaction);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      for (const directory of fixture.directories)
+        if (!knownDirectories.has(directory)) directories.add(directory);
+      restoreSync?.();
+      try {
+        await api.shutdown();
+      } finally {
+        fetch.mockRestore();
+        await Promise.all(
+          [...directories].map((directory) =>
+            rm(directory, { recursive: true, force: true }),
+          ),
+        );
+      }
+    }
+  },
+  30_000,
+);

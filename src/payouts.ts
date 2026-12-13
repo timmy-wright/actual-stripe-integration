@@ -215,7 +215,7 @@ export function analyzePayouts(
   function displayCategories(
     totals: CategoryTotal[],
     issues: string[],
-    blockers: string[],
+    block: (issue: string) => void,
   ) {
     return totals.map(({ categoryId, amount }) => {
       const category = categories.get(categoryId);
@@ -227,8 +227,7 @@ export function analyzePayouts(
         issue = `Actual category group ${JSON.stringify(category.group_id)} not found for category ${JSON.stringify(category.name)}.`;
       }
       if (issue && !issues.includes(issue)) {
-        issues.push(issue);
-        blockers.push(issue);
+        block(issue);
       }
       return {
         categoryGroup: group?.name ?? null,
@@ -283,9 +282,11 @@ export function analyzePayouts(
   const analyses = batches.map((batch, index) => {
     const issues = [...batch.issues];
     const blockers = [...batch.issues];
-    function block(issue: string) {
+    const splitRepairBlockers = [...batch.issues];
+    function block(issue: string, repairable = false) {
       issues.push(issue);
       blockers.push(issue);
+      if (!repairable) splitRepairBlockers.push(issue);
     }
     let expectedCategories: CategoryTotal[] = [];
     let allocationComplete = false;
@@ -353,7 +354,7 @@ export function analyzePayouts(
           ))
         : [transaction];
       if (sumAmounts(lines.map((line) => line.amount)) !== transaction.amount)
-        block('Actual split total does not equal the deposit amount.');
+        block('Actual split total does not equal the deposit amount.', true);
       if (transaction.transfer_id || lines.some((line) => line.transfer_id))
         block(
           'Deposit is coded as a transfer rather than categorised income and fees.',
@@ -375,12 +376,12 @@ export function analyzePayouts(
     const displayedExpectedCategories = displayCategories(
       expectedCategories,
       issues,
-      blockers,
+      block,
     );
     const displayedActualCategories = displayCategories(
       actualCategories,
       issues,
-      blockers,
+      (issue) => block(issue, true),
     );
     const report = {
       payoutId: batch.payout.id,
@@ -402,7 +403,14 @@ export function analyzePayouts(
       actualCategories: displayedActualCategories,
       issues,
     };
-    return { report, transaction, lines, expectedCategories, blockers };
+    return {
+      report,
+      transaction,
+      lines,
+      expectedCategories,
+      blockers,
+      splitRepairBlockers,
+    };
   });
   const payouts = analyses.map((analysis) => analysis.report);
   const report = {

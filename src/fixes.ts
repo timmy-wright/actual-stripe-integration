@@ -8,7 +8,7 @@ import {
 } from './actual.js';
 import type { IntegrationConfig } from './config.js';
 import {
-  type CategoryFixProposal,
+  type FixProposal,
   type FixDecision,
   type FixOutcome,
   type FixSummary,
@@ -17,20 +17,49 @@ import {
 } from './fix-rules.js';
 import { payoutSearchRange } from './payouts.js';
 
-function actionKey(proposal: CategoryFixProposal) {
+function actionKey(proposal: FixProposal) {
   return JSON.stringify([
     proposal.ruleId,
     proposal.payoutId,
     proposal.transactionId,
     proposal.partId,
-    proposal.to.categoryId,
+    proposal.ruleId === 'split-part-category'
+      ? proposal.to.categoryId
+      : proposal.to.parts.map((part) => [
+          part.partId,
+          part.categoryId,
+          part.amount,
+        ]),
   ]);
 }
 
 function outcome(
-  proposal: CategoryFixProposal,
+  proposal: FixProposal,
   status: FixOutcome['status'],
 ): FixOutcome {
+  if (proposal.ruleId === 'payout-split-allocation') {
+    return {
+      ruleId: proposal.ruleId,
+      payoutId: proposal.payoutId,
+      arrivalDate: proposal.arrivalDate,
+      currency: proposal.currency,
+      matchMethod: proposal.matchMethod,
+      transactionId: proposal.transactionId,
+      partId: null,
+      amount: proposal.amount,
+      from: proposal.from,
+      to: {
+        parts: proposal.to.parts.map((part) => ({
+          partId: part.partId,
+          amount: part.amount,
+          category: part.category,
+          notes: part.notes,
+          payee: part.payee,
+        })),
+      },
+      status,
+    };
+  }
   return {
     ruleId: proposal.ruleId,
     payoutId: proposal.payoutId,
@@ -54,7 +83,7 @@ export async function runPayoutFixes(options: {
   connection: ActualConnection;
   referenceConfig: ResolvedActualConfig;
   context: PayoutFixContext;
-  confirm(proposal: CategoryFixProposal): Promise<FixDecision>;
+  confirm(proposal: FixProposal): Promise<FixDecision>;
   progress(message: string): void;
 }) {
   const fixes: FixSummary = {
@@ -63,7 +92,7 @@ export async function runPayoutFixes(options: {
     skippedPayouts: [],
   };
   const decided = new Set<string>();
-  let pending: CategoryFixProposal | undefined;
+  let pending: FixProposal | undefined;
   try {
     return await withActualPayoutSession(
       options.config,
@@ -112,20 +141,30 @@ export async function runPayoutFixes(options: {
           if (!current || !isDeepStrictEqual(current, proposal)) {
             fixes.changes.push(outcome(proposal, 'stale'));
             options.progress(
-              `Skipped stale proposal for Actual part ${JSON.stringify(proposal.partId)}.`,
+              `Skipped stale proposal for Actual transaction ${JSON.stringify(proposal.transactionId)}.`,
             );
             continue;
           }
           pending = proposal;
-          const result = await session.applyCategory({
-            expectedTransaction: proposal.snapshot.transaction,
-            partId: proposal.partId,
-            categoryId: proposal.to.categoryId,
-          });
+          const result =
+            proposal.ruleId === 'split-part-category'
+              ? await session.applyCategory({
+                  expectedTransaction: proposal.snapshot.transaction,
+                  partId: proposal.partId,
+                  categoryId: proposal.to.categoryId,
+                })
+              : await session.applySplit({
+                  expectedTransaction: proposal.snapshot.transaction,
+                  parts: proposal.to.parts.map((part) => ({
+                    partId: part.partId,
+                    amount: part.amount,
+                    categoryId: part.categoryId,
+                  })),
+                });
           pending = undefined;
           fixes.changes.push(outcome(proposal, result.status));
           options.progress(
-            `${result.status === 'applied' ? 'Applied and synced' : 'Skipped stale'} category change for Actual part ${JSON.stringify(proposal.partId)}.`,
+            `${result.status === 'applied' ? 'Applied and synced' : 'Skipped stale'} ${proposal.ruleId === 'split-part-category' ? 'category change' : 'split allocation repair'} for Actual transaction ${JSON.stringify(proposal.transactionId)}.`,
           );
         }
         const final = plan(await refresh());
@@ -138,7 +177,7 @@ export async function runPayoutFixes(options: {
       (change) => change.status === 'applied',
     ).length;
     throw new Error(
-      `Fix run stopped after ${applied} verified category change(s); verified changes were not rolled back.${pending ? ` The attempted change for Actual part ${JSON.stringify(pending.partId)} is unverified and may have reached the server.` : ''} ${error instanceof Error ? error.message : 'Unexpected fix failure.'}`,
+      `Fix run stopped after ${applied} verified change(s); verified changes were not rolled back.${pending ? ` The attempted change for Actual transaction ${JSON.stringify(pending.transactionId)} is unverified and may have reached the server.` : ''} ${error instanceof Error ? error.message : 'Unexpected fix failure.'}`,
       { cause: error },
     );
   }

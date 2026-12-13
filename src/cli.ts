@@ -55,7 +55,7 @@ Dates are UTC: --from is inclusive and --to is exclusive.
 validate-actual, validate-payouts, and version 2/3 preview require ACTUAL_SERVER_URL, ACTUAL_PASSWORD, and ACTUAL_SYNC_ID.
 validate-payouts selects by payout arrival date and requires a two-decimal budget currency (such as NZD).
 --human-output prints readable payout validation messages instead of JSON; exit codes are unchanged.
---fix interactively offers category-only fixes for existing split parts; each change requires confirmation (default no).
+--fix offers confirmed category, split-amount, and split-structure repairs (default no); deposit totals stay unchanged.
 Fixes require payout-ID or bank-reference matches. Without --fix, validation is read-only.
 Encrypted budgets also require ACTUAL_ENCRYPTION_PASSWORD.
 Exit codes: 0 = success, 1 = error, 2 = report needs review.

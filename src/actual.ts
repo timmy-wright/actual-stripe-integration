@@ -2,6 +2,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { randomUUID } from 'node:crypto';
+import { sumAmounts } from './preview.js';
 import type {
   APIAccountEntity,
   APICategoryEntity,
@@ -269,13 +271,19 @@ export type ActualCategoryChange = {
   partId: string;
   categoryId: string;
 };
+export type ActualSplitChange = {
+  expectedTransaction: ActualTransaction;
+  parts: { partId: string | null; amount: number; categoryId: string }[];
+};
+type ActualFixResult = {
+  status: 'applied' | 'stale';
+  data: ValidActualPayoutData;
+};
 export type ActualPayoutSession = {
   read(): Promise<ActualPayoutData>;
   sync(): Promise<void>;
-  applyCategory(change: ActualCategoryChange): Promise<{
-    status: 'applied' | 'stale';
-    data: ValidActualPayoutData;
-  }>;
+  applyCategory(change: ActualCategoryChange): Promise<ActualFixResult>;
+  applySplit(change: ActualSplitChange): Promise<ActualFixResult>;
 };
 
 async function readReferences(api: ActualSdk, config: IntegrationConfig) {
@@ -376,6 +384,27 @@ export function withActualPayoutSession<T>(
       await api.sync();
       await api.sync();
     }
+    async function writeAndVerify(
+      write: () => Promise<unknown>,
+      valid: (data: ValidActualPayoutData) => boolean,
+    ): Promise<ActualFixResult> {
+      guard.writing();
+      await write();
+      async function verify() {
+        const data = await readValid();
+        guard.stage('verifying the approved transaction change');
+        if (!valid(data))
+          throw new ActualStateError(
+            'Actual transaction update could not be verified without unapproved changes. Stop and review the budget before retrying.',
+          );
+        return data;
+      }
+      await verify();
+      await sync();
+      const data = await verify();
+      guard.verified();
+      return { status: 'applied', data };
+    }
     return operation({
       read,
       sync,
@@ -412,28 +441,163 @@ export function withActualPayoutSession<T>(
             'Actual split part disappeared before the category change.',
           );
         changed.category = categoryId;
-        guard.writing();
-        await api.updateTransaction(partId, { category: categoryId });
-        async function verify() {
-          const data = await readValid();
-          guard.stage('verifying the category-only change');
-          if (
-            !isDeepStrictEqual(
+        return writeAndVerify(
+          () => api.updateTransaction(partId, { category: categoryId }),
+          (data) =>
+            isDeepStrictEqual(
               actualTransactionFamily(data, transactionId),
               expected,
-            )
-          ) {
-            throw new ActualStateError(
-              'Actual category update could not be verified without other transaction changes. Stop and review the budget before retrying.',
-            );
-          }
-          return data;
+            ),
+        );
+      },
+      async applySplit({ expectedTransaction, parts }) {
+        const before = await readValid();
+        const transaction = actualTransactionFamily(
+          before,
+          expectedTransaction.id,
+        );
+        if (
+          !transaction ||
+          !isDeepStrictEqual(transaction, expectedTransaction)
+        )
+          return { status: 'stale', data: before };
+        const currentParts = transaction.is_parent
+          ? (transaction.subtransactions ?? [])
+          : [];
+        const payeeIds = new Set(
+          [transaction, ...currentParts].flatMap((part) =>
+            part.payee ? [part.payee] : [],
+          ),
+        );
+        if (
+          transaction.is_child ||
+          transaction.parent_id ||
+          transaction.transfer_id ||
+          currentParts.some((part) => part.transfer_id) ||
+          before.payees.some(
+            (payee) => payeeIds.has(payee.id) && payee.transfer_acct,
+          )
+        )
+          throw new ActualStateError(
+            'Transfer transactions cannot be rebuilt as payout splits.',
+          );
+        if (
+          !parts.length ||
+          sumAmounts(parts.map((part) => part.amount)) !== transaction.amount
+        )
+          throw new ActualStateError(
+            'Proposed splits do not reconcile to the unchanged deposit total.',
+          );
+        const reused = parts.flatMap((part) =>
+          part.partId ? [part.partId] : [],
+        );
+        if (
+          new Set(reused).size !== reused.length ||
+          reused.some((id) => !currentParts.some((part) => part.id === id))
+        )
+          throw new ActualStateError(
+            'Proposed split part identities are invalid.',
+          );
+        if (
+          parts.some(
+            (part) =>
+              !before.categories.some(
+                (category) =>
+                  category.id === part.categoryId &&
+                  before.categoryGroups.some(
+                    (group) => group.id === category.group_id,
+                  ),
+              ),
+          )
+        )
+          return { status: 'stale', data: before };
+        const next = parts.map((part, index): ActualTransaction => {
+          const previous = currentParts.find(
+            (current) => current.id === part.partId,
+          );
+          return {
+            ...(previous ?? { payee: transaction.payee ?? null }),
+            id: part.partId ?? randomUUID(),
+            account: transaction.account,
+            date: transaction.date,
+            amount: part.amount,
+            category: part.categoryId,
+            sort_order: -(index + 1),
+          };
+        });
+        const transactionId = transaction.id;
+        const parentChanges = [
+          'category',
+          'subtransactions',
+          'is_parent',
+          'is_child',
+          'parent_id',
+          'error',
+        ];
+        const partChanges = ['amount', 'category', 'sort_order', 'error'];
+        function metadata(record: ActualTransaction, allowed: string[]) {
+          return Object.fromEntries(
+            Object.entries(record).filter(
+              ([key, value]) => !allowed.includes(key) && value != null,
+            ),
+          );
         }
-        await verify();
-        await sync();
-        const data = await verify();
-        guard.verified();
-        return { status: 'applied', data };
+        return writeAndVerify(
+          async () => {
+            await api.updateTransaction(transactionId, {
+              category: '',
+              subtransactions: next,
+            });
+            // Parent updates replace blank child payees with the parent's payee.
+            if (transaction.payee) {
+              for (const child of next) {
+                if (reused.includes(child.id) && child.payee == null)
+                  await api.updateTransaction(child.id, { payee: null });
+              }
+            }
+          },
+          (data) => {
+            const changed = actualTransactionFamily(data, transactionId);
+            const children = changed?.subtransactions ?? [];
+            if (
+              !changed?.is_parent ||
+              changed.is_child ||
+              changed.parent_id ||
+              Boolean(changed.category) ||
+              changed.error != null ||
+              !isDeepStrictEqual(
+                metadata(changed, parentChanges),
+                metadata(transaction, parentChanges),
+              ) ||
+              children.length !== next.length ||
+              new Set(children.map((part) => part.id)).size !== next.length
+            )
+              return false;
+            return next.every((expected) => {
+              const child = children.find((part) => part.id === expected.id);
+              if (
+                !child?.is_child ||
+                child.is_parent ||
+                child.parent_id !== transactionId ||
+                child.account !== transaction.account ||
+                child.date !== transaction.date ||
+                child.amount !== expected.amount ||
+                child.category !== expected.category
+              )
+                return false;
+              const previous = currentParts.find(
+                (part) => part.id === expected.id,
+              );
+              return previous
+                ? isDeepStrictEqual(
+                    metadata(child, partChanges),
+                    metadata(previous, partChanges),
+                  )
+                : (child.payee ?? null) === (transaction.payee ?? null) &&
+                    child.notes == null;
+            });
+          },
+        );
       },
     });
   });

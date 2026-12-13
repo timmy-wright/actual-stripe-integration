@@ -1,10 +1,11 @@
 import { createInterface } from 'node:readline/promises';
 import type { Readable, Writable } from 'node:stream';
 import type {
-  CategoryFixProposal,
+  FixProposal,
   CategoryLabel,
   FixDecision,
   FixSummary,
+  SplitPart,
 } from './fix-rules.js';
 import { escapeControlCharacters, money } from './human-output.js';
 
@@ -27,7 +28,31 @@ function category(label: CategoryLabel | null) {
     : '(uncategorised)';
 }
 
-export function formatFixProposal(proposal: CategoryFixProposal) {
+export function formatFixProposal(proposal: FixProposal) {
+  if (proposal.ruleId === 'payout-split-allocation') {
+    function part(line: SplitPart) {
+      return `  ${line.partId ?? '(new part)'}: ${money(line.amount, proposal.currency)}; ${category(line.category)}${line.payee ? `; payee: ${line.payee}` : ''}${line.notes !== null ? `; notes: ${line.notes}` : ''}`;
+    }
+    const retained = new Set(proposal.to.parts.map((part) => part.partId));
+    const removed = proposal.from.isSplit
+      ? proposal.from.parts.filter((part) => !retained.has(part.partId))
+      : [];
+    return [
+      `Stripe payout ${proposal.payoutId} on ${proposal.arrivalDate} (${proposal.matchMethod}).`,
+      `Actual transaction ${proposal.transactionId}. Deposit total ${money(proposal.amount, proposal.currency)} unchanged; bank metadata preserved.`,
+      `Before (${proposal.from.isSplit ? 'split' : 'unsplit'}):`,
+      ...proposal.from.parts.map(part),
+      'After:',
+      ...proposal.to.parts.map(part),
+      ...(removed.length
+        ? [
+            `Removed parts (including their notes and payees): ${removed.map((part) => part.partId).join(', ')}.`,
+          ]
+        : []),
+    ]
+      .map(escapeControlCharacters)
+      .join('\n');
+  }
   return [
     `Stripe payout ${proposal.payoutId} on ${proposal.arrivalDate} (${proposal.matchMethod}).`,
     `Actual transaction ${proposal.transactionId}, part ${proposal.partId}: ${money(proposal.amount, proposal.currency)}.`,
@@ -62,7 +87,7 @@ export function createFixPrompter(
   });
   reader.on('SIGINT', () => reader.close());
   return {
-    async confirm(proposal: CategoryFixProposal): Promise<FixDecision> {
+    async confirm(proposal: FixProposal): Promise<FixDecision> {
       if (closed) return 'quit';
       output.write(`${formatFixProposal(proposal)}\n`);
       while (!closed) {
@@ -72,7 +97,9 @@ export function createFixPrompter(
         let answer: string;
         try {
           answer = await reader.question(
-            'Apply this category change? [y/N/q] ',
+            proposal.ruleId === 'split-part-category'
+              ? 'Apply this category change? [y/N/q] '
+              : 'Apply this complete split repair? [y/N/q] ',
             { signal: abort.signal },
           );
         } catch (error) {

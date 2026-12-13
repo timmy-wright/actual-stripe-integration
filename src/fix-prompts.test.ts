@@ -151,4 +151,51 @@ describe('fix prompts', () => {
     expect(text).toMatch(/cancelled/i);
     expect(text).toContain('Ambiguous\\u000aamounts');
   });
+
+  it('previews the complete structural change and explicitly warns about removed notes', () => {
+    const text = formatFixProposal({
+      ...proposal,
+      ruleId: 'payout-split-allocation',
+      partId: null,
+      from: {
+        isSplit: true,
+        parts: [
+          {
+            partId: 'actual_member',
+            amount: 5000,
+            category: null,
+            notes: null,
+            payee: null,
+          },
+          {
+            partId: 'old_extra',
+            amount: 0,
+            category: null,
+            notes: 'Old\nnote',
+            payee: 'Old payee',
+          },
+        ],
+      },
+      to: {
+        parts: [
+          {
+            partId: 'actual_member',
+            amount: 5000,
+            categoryId: 'membership',
+            category: { categoryGroup: 'Income', categoryName: 'Membership' },
+            notes: null,
+            payee: null,
+          },
+        ],
+      },
+    });
+    expect(text).toContain('Before');
+    expect(text).toContain('After');
+    expect(text).toContain('unchanged');
+    expect(text).toContain('Income / Membership');
+    expect(text).toContain('old_extra');
+    expect(text).toContain('Old\\u000anote');
+    expect(text).toMatch(/removed/i);
+    expect(text).not.toContain('Old\nnote');
+  });
 });
