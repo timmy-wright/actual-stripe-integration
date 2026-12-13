@@ -46,7 +46,7 @@ stripe:
       applicationId: ca_example
       eventIdMetadataKey: event_code
       events:
-        event-example:
+        - pattern: event-example
           actual-category-id: conference
 `;
     it('loads nested Stripe products and generic application/metadata mappings', () => {
@@ -63,9 +63,12 @@ stripe:
             'arbitrary-label': {
               applicationId: 'ca_example',
               eventIdMetadataKey: 'event_code',
-              events: {
-                'event-example': { 'actual-category-id': 'conference' },
-              },
+              events: [
+                {
+                  pattern: 'event-example',
+                  'actual-category-id': 'conference',
+                },
+              ],
             },
           },
         },
@@ -76,14 +79,16 @@ stripe:
       const input = source
         .replace(/ {2}products:[\s\S]*? {2}integrations:/, '  integrations:')
         .replace('arbitrary-label:', '__proto__:')
-        .replace('event-example:', '__proto__:');
+        .replace('pattern: event-example', 'pattern: __proto__');
       const config = parseConfig(input);
       if (config.version !== 3) throw new Error('Expected version 3');
       expect(Object.keys(config.stripe.integrations ?? {})).toEqual([
         '__proto__',
       ]);
       expect(
-        Object.keys(config.stripe.integrations?.['__proto__']?.events ?? {}),
+        config.stripe.integrations?.['__proto__']?.events.map(
+          (event) => event.pattern,
+        ),
       ).toEqual(['__proto__']);
     });
 
@@ -103,12 +108,16 @@ stripe:
         source.replace('applicationId: ca_example', 'applicationId: " "'),
       ],
       [
-        'blank event ID',
-        source.replace('        event-example:', '        "":'),
+        'blank event pattern',
+        source.replace('pattern: event-example', 'pattern: " "'),
       ],
       [
         'empty event mappings',
-        source.replace(/ {6}events:[\s\S]*/, '      events: {}'),
+        source.replace(/ {6}events:[\s\S]*/, '      events: []'),
+      ],
+      [
+        'old event object format',
+        source.replace('- pattern: event-example', 'event-example:'),
       ],
       ['no mappings', source.replace(/stripe:[\s\S]*/, 'stripe: {}')],
       [
@@ -136,10 +145,30 @@ stripe:
       applicationId: ca_example
       eventIdMetadataKey: event_code
       events:
-        event-example:
+        - pattern: event-example
           actual-category-id: other-category
 `),
       ).toThrow(/overlap|ambiguous/i);
+    });
+
+    it('preserves pattern order including numeric-looking event identifiers', () => {
+      const config = parseConfig(
+        source.replace(
+          '        - pattern: event-example\n          actual-category-id: conference',
+          `        - pattern: "20"
+          actual-category-id: first
+        - pattern: "3"
+          actual-category-id: second
+        - pattern: "*"
+          actual-category-id: fallback`,
+        ),
+      );
+      if (config.version !== 3) throw new Error('Expected version 3');
+      expect(config.stripe.integrations?.['arbitrary-label']?.events).toEqual([
+        { pattern: '20', 'actual-category-id': 'first' },
+        { pattern: '3', 'actual-category-id': 'second' },
+        { pattern: '*', 'actual-category-id': 'fallback' },
+      ]);
     });
   });
 

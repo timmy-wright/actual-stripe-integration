@@ -17,6 +17,9 @@ stripe:
       applicationId: ca_replace_with_application_id
       eventIdMetadataKey: event_id
       events:
-        replace-with-event-id:
+        - pattern: 'conference-*'
           actual-group: Income
           actual-category-name: Conference
+        - pattern: '*'
+          actual-group: Income
+          actual-category-name: Membership

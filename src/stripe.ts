@@ -1,4 +1,5 @@
 import Stripe from 'stripe';
+import picomatch from 'picomatch';
 import type { ResolvedNameConfig } from './actual.js';
 import type { ResolvedConfig, ResolvedIntegrationRules } from './config.js';
 import { type DateRange } from './dates.js';
@@ -166,15 +167,16 @@ function integrationConfigHint(
   const rule = {
     applicationId,
     eventIdMetadataKey: candidate?.key ?? 'replace-with-metadata-key',
-    events: Object.fromEntries([
-      [
-        candidate?.value ?? 'replace-with-metadata-value',
-        {
-          'actual-group': 'replace-with-actual-group-name',
-          'actual-category-name': 'replace-with-actual-category-name',
-        },
-      ],
-    ]),
+    events: [
+      {
+        // Suggested patterns must match only the observed metadata value.
+        pattern:
+          candidate?.value.replace(/[\\*?[\]{}()!+@"|]/g, '\\$&') ??
+          'replace-with-metadata-value',
+        'actual-group': 'replace-with-actual-group-name',
+        'actual-category-name': 'replace-with-actual-category-name',
+      },
+    ],
   };
   const instruction = candidate
     ? 'Verify the suggested metadata selector and replace the integration label and Actual category placeholders.'
@@ -240,9 +242,10 @@ async function integrationPurchase(
     }
     const eventId = intentEvent ?? chargeEvent;
     const categoryId =
-      eventId !== undefined && Object.hasOwn(rule.events, eventId)
-        ? rule.events[eventId]
-        : undefined;
+      eventId === undefined
+        ? undefined
+        : rule.events.find((event) => picomatch.isMatch(eventId, event.pattern))
+            ?.categoryId;
     if (eventId !== undefined && categoryId !== undefined) {
       matches.push({
         applicationId: rule.applicationId,

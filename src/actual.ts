@@ -147,15 +147,16 @@ function resolveReferences(
     for (const [label, rule] of Object.entries(
       config.stripe.integrations ?? {},
     )) {
-      const events = new Map<string, string>();
-      for (const [eventId, reference] of Object.entries(rule.events)) {
+      const events: ResolvedIntegrationRules[string]['events'] = [];
+      for (const [index, reference] of rule.events.entries()) {
         const category = categoryFor(
           reference,
-          `stripe.integrations[${JSON.stringify(label)}].events[${JSON.stringify(eventId)}]`,
+          `stripe.integrations[${JSON.stringify(label)}].events[${index}]`,
         );
-        if (category) events.set(eventId, category.id);
+        if (category)
+          events.push({ pattern: reference.pattern, categoryId: category.id });
       }
-      integrations.set(label, { ...rule, events: Object.fromEntries(events) });
+      integrations.set(label, { ...rule, events });
     }
   }
   if (issues.length > 0) return { valid: false, issues };

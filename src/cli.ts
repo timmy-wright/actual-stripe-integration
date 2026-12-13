@@ -208,7 +208,7 @@ export async function runCli(args: string[]): Promise<number> {
       let mappings = `${Object.keys(getProductMappings(config)).length} product mappings`;
       if (config.version === 3) {
         const events = Object.values(config.stripe.integrations ?? {}).reduce(
-          (count, rule) => count + Object.keys(rule.events).length,
+          (count, rule) => count + rule.events.length,
           0,
         );
         mappings += `, ${events} integration event mappings`;

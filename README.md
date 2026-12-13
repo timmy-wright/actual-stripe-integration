@@ -43,9 +43,12 @@ stripe:
       applicationId: ca_replace_with_application_id
       eventIdMetadataKey: event_id
       events:
-        replace-with-event-id:
+        - pattern: 'conference-*'
           actual-group: Income
           actual-category-name: Conference
+        - pattern: '*'
+          actual-group: Income
+          actual-category-name: Membership
 ```
 
 Version 3 `stripe.products` keys are exact, case-sensitive **Stripe product names**.
@@ -64,17 +67,31 @@ Product-only, integration-only, and combined configurations are supported.
 At least one product or integration event mapping is required.
 
 Integration labels such as `humanitix` are descriptive only. Matching uses the
-Stripe application ID and the exact event value under `eventIdMetadataKey` in
-Charge or PaymentIntent metadata. Replace the example application and event IDs
-with values inspected in your Stripe account. No Humanitix-specific API or logic
-is used.
+Stripe application ID and the event value under `eventIdMetadataKey` in
+Charge or PaymentIntent metadata. Each integration's `events` is an ordered array
+of category selectors with a `pattern` field. Patterns use
+[picomatch](https://www.npmjs.com/package/picomatch) glob syntax and are
+case-sensitive: `conference-*` matches event values beginning with `conference-`.
+The **first matching item wins**, even when a later item is an exact match.
+Put specific patterns first and a quoted `"*"` fallback last. Standard picomatch
+path conventions apply: `*` does not match `/` or leading dots; `**` and the
+appropriate explicit dot patterns are needed for those values. Escape glob
+metacharacters with a backslash for literal matching; YAML single quotes preserve
+backslashes. The actual metadata event value is retained in transaction identity.
+The old event-object format is no longer accepted.
+
+Replace the example application ID and patterns with values appropriate to
+your Stripe account. No Humanitix-specific API or logic is used.
 
 Native invoice or Checkout line allocation takes precedence. Only payments
 without either association can use an integration mapping, which assigns the
 **whole payment** to its event category. Conflicting application IDs or metadata,
-unknown events, and multiple matching rules require review rather than guessing.
-Duplicate application/key/event rules are rejected during config validation;
-rules with different metadata keys can still be ambiguous for a given payment.
+unmatched events, and matches in multiple integrations require review rather than
+guessing. A wildcard still requires the configured event metadata field to exist.
+Event order applies only within an integration, not between integration labels.
+Duplicate application/key/pattern rules across integrations are rejected during
+config validation; other overlapping integration rules can still be ambiguous
+for a given payment.
 Mixed-category tickets within one event and external order API lookups are not
 supported.
 

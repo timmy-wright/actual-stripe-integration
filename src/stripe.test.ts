@@ -21,10 +21,10 @@ describe('application metadata allocation', () => {
     'arbitrary-label': {
       applicationId: 'ca_example',
       eventIdMetadataKey: 'event_code',
-      events: {
-        'event-example': 'conference-category-id',
-        'another-event': 'other-category-id',
-      },
+      events: [
+        { pattern: 'event-example', categoryId: 'conference-category-id' },
+        { pattern: 'another-event', categoryId: 'other-category-id' },
+      ],
     },
   };
   async function purchase(
@@ -109,12 +109,13 @@ describe('application metadata allocation', () => {
       'replace-with-integration-label': {
         applicationId: 'ca_missing',
         eventIdMetadataKey: 'plan',
-        events: {
-          'plan-example': {
+        events: [
+          {
+            pattern: 'plan-example',
             'actual-group': 'replace-with-actual-group-name',
             'actual-category-name': 'replace-with-actual-category-name',
           },
-        },
+        ],
       },
     });
     expect(result.purchase?.lines).toEqual([]);
@@ -131,7 +132,7 @@ describe('application metadata allocation', () => {
       const issue = result.purchase?.issues[0] ?? '';
       expect(issue).toContain('ca_missing');
       expect(issue).toContain('"eventIdMetadataKey":"plan"');
-      expect(issue).toContain('"intent-plan-example":');
+      expect(issue).toContain('"pattern":"intent-plan-example"');
     },
   );
 
@@ -158,7 +159,7 @@ describe('application metadata allocation', () => {
       expect(issue).toContain(
         '"eventIdMetadataKey":"replace-with-metadata-key"',
       );
-      expect(issue).toContain('"replace-with-metadata-value":');
+      expect(issue).toContain('"pattern":"replace-with-metadata-value"');
       expect(issue).not.toContain('private-email-value');
       expect(result.purchase?.lines).toEqual([]);
     },
@@ -174,7 +175,7 @@ describe('application metadata allocation', () => {
     const issue = result.purchase?.issues[0] ?? '';
     expect(issue).toContain('ca_example');
     expect(issue).toContain('"eventIdMetadataKey":"event_code"');
-    expect(issue).toContain('"unmapped-event":');
+    expect(issue).toContain('"pattern":"unmapped-event"');
     expect(result.purchase?.lines).toEqual([]);
   });
 
@@ -188,9 +189,56 @@ describe('application metadata allocation', () => {
     expect(yaml).toBeDefined();
     const fragment = parseYaml(yaml ?? '');
     expect(
-      Object.keys(fragment['replace-with-integration-label'].events),
-    ).toEqual([value]);
+      fragment['replace-with-integration-label'].events.map(
+        (event: { pattern: string }) => event.pattern,
+      ),
+    ).toEqual(['plan: \\"quoted\\"\nstripe: \\{\\}']);
     expect(issue).not.toContain('\n');
+  });
+
+  it.each([
+    'event-*',
+    'event?[1]',
+    'event{one,two}',
+    '!(event)',
+    'event "quoted"',
+    'event\\name',
+  ])('suggests a literal pattern for event metadata %s', async (value) => {
+    const options = {
+      charge: { application: 'ca_missing', metadata: { plan: value } },
+    };
+    const result = await purchase(options);
+    const fragment = parseYaml(
+      result.purchase?.issues[0]?.split('Add under stripe.integrations: ')[1] ??
+        '',
+    );
+    const pattern =
+      fragment['replace-with-integration-label'].events[0].pattern;
+    const mappings = {
+      suggested: {
+        applicationId: 'ca_missing',
+        eventIdMetadataKey: 'plan',
+        events: [{ pattern, categoryId: 'suggested-category' }],
+      },
+    };
+    const matched = await purchase(options, mappings);
+    expect(matched.purchase).toMatchObject({
+      issues: [],
+      lines: [
+        { integration: { eventId: value, categoryId: 'suggested-category' } },
+      ],
+    });
+    const other = await purchase(
+      {
+        charge: {
+          application: 'ca_missing',
+          metadata: { plan: `${value}-other` },
+        },
+      },
+      mappings,
+    );
+    expect(other.purchase?.lines).toEqual([]);
+    expect(other.purchase?.issues.length).toBeGreaterThan(0);
   });
 
   it('does not invent an application ID when none is available', async () => {
@@ -226,7 +274,15 @@ describe('application metadata allocation', () => {
       });
       cleanups.push(server.close);
       const report = buildPreview(
-        await collectMovements(server.stripe, range, rules),
+        await collectMovements(server.stripe, range, {
+          refund: {
+            applicationId: 'ca_example',
+            eventIdMetadataKey: 'event_code',
+            events: [
+              { pattern: 'event-*', categoryId: 'conference-category-id' },
+            ],
+          },
+        }),
         {
           version: 1,
           actual: {
@@ -294,25 +350,86 @@ describe('application metadata allocation', () => {
     expect(result.purchase?.issues.length).toBeGreaterThan(0);
   });
 
-  it('rejects multiple matching rules even when their metadata keys differ', async () => {
-    const result = await purchase(
-      {
-        intentMetadata: {
-          event_code: 'event-example',
-          other_key: 'another-event',
+  it.each(['event_code', 'other_key'])(
+    'rejects matches in multiple integrations using metadata key %s',
+    async (key) => {
+      const result = await purchase(
+        {
+          intentMetadata: {
+            event_code: 'event-example',
+            other_key: 'another-event',
+          },
         },
-      },
-      {
-        ...rules,
-        'another-label': {
-          applicationId: 'ca_example',
-          eventIdMetadataKey: 'other_key',
-          events: { 'another-event': 'conference-category-id' },
+        {
+          ...rules,
+          'another-label': {
+            applicationId: 'ca_example',
+            eventIdMetadataKey: key,
+            events: [{ pattern: '*', categoryId: 'conference-category-id' }],
+          },
         },
+      );
+      expect(result.purchase?.lines).toEqual([]);
+      expect(result.purchase?.issues.join(' ')).toMatch(/ambiguous|multiple/i);
+    },
+  );
+
+  it.each([
+    ['exact before glob', ['event-example', 'event-*', '*'], 0],
+    ['glob before exact', ['event-*', 'event-example', '*'], 0],
+    ['catch-all before exact', ['*', 'event-example', 'event-*'], 0],
+    ['overlapping globs', ['event-?xample', 'event-*', '*'], 0],
+    ['skips nonmatching patterns', ['other-*', 'event-*', '*'], 1],
+    ['catch-all fallback', ['other-*', '*'], 1],
+    ['case-sensitive patterns', ['EVENT-*', '*'], 1],
+  ])(
+    'uses the first matching pattern: %s',
+    async (_label, patterns, selected) => {
+      const result = await purchase(
+        {},
+        {
+          ordered: {
+            applicationId: 'ca_example',
+            eventIdMetadataKey: 'event_code',
+            events: patterns.map((pattern, index) => ({
+              pattern,
+              categoryId:
+                index === selected ? 'selected-category' : 'other-category',
+            })),
+          },
+        },
+      );
+      expect(result.purchase).toMatchObject({
+        issues: [],
+        lines: [
+          {
+            integration: {
+              eventId: 'event-example',
+              categoryId: 'selected-category',
+            },
+          },
+        ],
+      });
+    },
+  );
+
+  it.each([
+    ['missing event', { charge: { application: 'ca_example', metadata: {} } }],
+    [
+      'conflicting event',
+      { intentMetadata: { event_code: 'different-event' } },
+    ],
+    ['conflicting application', { intentApplication: 'ca_unrelated' }],
+  ])('does not let a catch-all hide %s', async (_label, options) => {
+    const result = await purchase(options, {
+      fallback: {
+        applicationId: 'ca_example',
+        eventIdMetadataKey: 'event_code',
+        events: [{ pattern: '*', categoryId: 'fallback-category' }],
       },
-    );
+    });
     expect(result.purchase?.lines).toEqual([]);
-    expect(result.purchase?.issues.join(' ')).toMatch(/ambiguous|multiple/i);
+    expect(result.purchase?.issues.length).toBeGreaterThan(0);
   });
 
   it('keeps native Checkout allocation instead of replacing its product lines', async () => {

@@ -17,6 +17,6 @@ stripe:
       applicationId: ca_example
       eventIdMetadataKey: event_code
       events:
-        event-example:
+        - pattern: event-example
           actual-group: Income
           actual-category-name: Conference

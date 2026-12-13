@@ -1362,12 +1362,12 @@ describe('payout validation CLI', () => {
       await runCli(['validate', '--config', integrationOnlyConfigPath]),
     ).toBe(0);
     expect(stdout.join(' ')).toContain(
-      '0 product mappings, 1 integration event mappings',
+      '0 product mappings, 2 integration event mappings',
     );
     expect(directory).toBeUndefined();
   });
 
-  it('previews integration payments without requiring a Stripe product catalogue', async () => {
+  it('preserves pattern order through category resolution and previews without a Stripe product catalogue', async () => {
     const server = await createPayoutFixture({
       noCheckout: true,
       charge: {
@@ -1426,7 +1426,7 @@ describe('payout validation CLI', () => {
       await runCli(['validate-actual', '--config', integrationOnlyConfigPath]),
     ).toBe(1);
     expect(stderr.join(' ')).toContain(
-      'stripe.integrations["another-label"].events["event-example"].actual-category-id',
+      'stripe.integrations["another-label"].events[0].actual-category-id',
     );
   });
 

@@ -37,6 +37,7 @@ const categoryReference = z
         value['actual-category-name'] !== undefined),
     'Specify actual-category-id or both actual-group and actual-category-name.',
   );
+const eventMapping = categoryReference.safeExtend({ pattern: name });
 function namedRecord<T extends z.ZodType>(value: T) {
   // Map validation preserves names such as "__proto__".
   return z
@@ -65,10 +66,7 @@ const nameConfigSchema = z.strictObject({
 const integrationRule = z.strictObject({
   applicationId: identifier,
   eventIdMetadataKey: name,
-  events: namedCategories.refine(
-    (events) => Object.keys(events).length > 0,
-    'Expected at least one event mapping',
-  ),
+  events: z.array(eventMapping).min(1, 'Expected at least one event mapping'),
 });
 const version3Schema = z
   .strictObject({
@@ -87,24 +85,24 @@ const version3Schema = z
       ),
   })
   .superRefine((config, context) => {
-    const seen = new Set<string>();
+    const seen = new Map<string, string>();
     for (const [label, rule] of Object.entries(
       config.stripe.integrations ?? {},
     )) {
-      for (const eventId of Object.keys(rule.events)) {
+      for (const [index, event] of rule.events.entries()) {
         const key = JSON.stringify([
           rule.applicationId,
           rule.eventIdMetadataKey,
-          eventId,
+          event.pattern,
         ]);
-        if (seen.has(key))
+        if (seen.has(key) && seen.get(key) !== label)
           context.addIssue({
             code: 'custom',
-            path: ['stripe', 'integrations', label, 'events', eventId],
+            path: ['stripe', 'integrations', label, 'events', index, 'pattern'],
             message:
               'Integration event mappings overlap; labels must not affect matching.',
           });
-        seen.add(key);
+        seen.set(key, label);
       }
     }
   });
@@ -124,7 +122,7 @@ export type ResolvedIntegrationRules = Record<
   {
     applicationId: string;
     eventIdMetadataKey: string;
-    events: Record<string, string>;
+    events: { pattern: string; categoryId: string }[];
   }
 >;
 export type ResolvedConfig = IdConfig & {
