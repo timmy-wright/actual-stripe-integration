@@ -16,6 +16,12 @@ import {
 } from './config.js';
 import { parseDateRange } from './dates.js';
 import { formatHumanPayoutReport } from './human-output.js';
+import {
+  assertInteractiveTerminal,
+  createFixPrompter,
+  formatFixSummary,
+} from './fix-prompts.js';
+import { runPayoutFixes } from './fixes.js';
 import { prepareConfig } from './prepare-config.js';
 import { buildPreview } from './preview.js';
 import {
@@ -37,7 +43,7 @@ const help = `Usage:
   actual-stripe-integration validate --config <path>
   actual-stripe-integration validate-actual --config <path>
   actual-stripe-integration preview --config <path> --from YYYY-MM-DD --to YYYY-MM-DD
-  actual-stripe-integration validate-payouts --config <path> --currency <code> --from YYYY-MM-DD --to YYYY-MM-DD [--date-tolerance-days 3] [--human-output]
+  actual-stripe-integration validate-payouts --config <path> --currency <code> --from YYYY-MM-DD --to YYYY-MM-DD [--date-tolerance-days 3] [--human-output] [--fix]
 
 validate: Checks YAML mappings offline, without credentials.
 validate-actual: Resolves account/category names or IDs against the Actual budget.
@@ -49,6 +55,8 @@ Dates are UTC: --from is inclusive and --to is exclusive.
 validate-actual, validate-payouts, and version 2/3 preview require ACTUAL_SERVER_URL, ACTUAL_PASSWORD, and ACTUAL_SYNC_ID.
 validate-payouts selects by payout arrival date and requires a two-decimal budget currency (such as NZD).
 --human-output prints readable payout validation messages instead of JSON; exit codes are unchanged.
+--fix interactively offers category-only fixes for existing split parts; each change requires confirmation (default no).
+Fixes require payout-ID or bank-reference matches. Without --fix, validation is read-only.
 Encrypted budgets also require ACTUAL_ENCRYPTION_PASSWORD.
 Exit codes: 0 = success, 1 = error, 2 = report needs review.
 No command imports transactions. Version 1 preview does not connect to Actual.`;
@@ -110,6 +118,7 @@ export async function runCli(args: string[]): Promise<number> {
         currency: { type: 'string' },
         'date-tolerance-days': { type: 'string' },
         'human-output': { type: 'boolean' },
+        fix: { type: 'boolean' },
       },
       strict: true,
       allowPositionals: true,
@@ -120,6 +129,10 @@ export async function runCli(args: string[]): Promise<number> {
     if (new Set(options.map((token) => token.name)).size !== options.length) {
       throw new Error('Options must not be repeated. Use --help for usage.');
     }
+    if (values.fix !== undefined && positionals[0] !== 'validate-payouts') {
+      throw new Error('--fix is only supported by validate-payouts.');
+    }
+    if (values.fix) assertInteractiveTerminal();
     if (
       values['human-output'] !== undefined &&
       positionals[0] !== 'validate-payouts'
@@ -236,6 +249,37 @@ export async function runCli(args: string[]): Promise<number> {
         settings.currency,
         resolved.integrations,
       );
+      if (values.fix) {
+        const prompter = createFixPrompter();
+        try {
+          const result = await runPayoutFixes({
+            config,
+            connection,
+            referenceConfig: actual.config,
+            context: {
+              batches,
+              config: resolved,
+              range,
+              currency: settings.currency,
+              dateToleranceDays: settings.dateToleranceDays,
+            },
+            confirm: prompter.confirm,
+            progress: prompter.progress,
+          });
+          console.log(
+            values['human-output']
+              ? `${formatFixSummary(result.fixes)}\n${formatHumanPayoutReport(result.report)}`
+              : JSON.stringify(
+                  { ...result.report, fixes: result.fixes },
+                  null,
+                  2,
+                ),
+          );
+          return result.report.needsReview || result.fixes.cancelled ? 2 : 0;
+        } finally {
+          prompter.close();
+        }
+      }
       const report = buildPayoutReport(
         batches,
         actual,

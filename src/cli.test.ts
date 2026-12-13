@@ -48,6 +48,22 @@ describe('CLI', () => {
   });
 
   it.each(['validate', 'validate-actual', 'preview', 'prepare-config'])(
+    'rejects --fix for %s',
+    async (command) => {
+      expect(await runCli([command, '--fix'])).toBe(1);
+      expect(stderr.join(' ')).toContain(
+        '--fix is only supported by validate-payouts.',
+      );
+      expect(stdout).toEqual([]);
+    },
+  );
+
+  it('rejects repeated --fix before making connections', async () => {
+    expect(await runCli(['validate-payouts', '--fix', '--fix'])).toBe(1);
+    expect(stderr.join(' ')).toMatch(/not be repeated/);
+  });
+
+  it.each(['validate', 'validate-actual', 'preview', 'prepare-config'])(
     'rejects --human-output for %s',
     async (command) => {
       expect(await runCli([command, '--human-output'])).toBe(1);

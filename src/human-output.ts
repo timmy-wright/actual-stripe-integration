@@ -12,9 +12,17 @@ function categoryName(category: Category) {
   return `${category.categoryGroup} / ${category.categoryName}`;
 }
 
-function money(amount: number, currency: string) {
+export function money(amount: number, currency: string) {
   const digits = Math.abs(amount).toString().padStart(3, '0');
   return `${currency.toUpperCase()} ${amount < 0 ? '-' : ''}${digits.slice(0, -2)}.${digits.slice(-2)}`;
+}
+
+export function escapeControlCharacters(text: string) {
+  return text.replace(
+    /\p{Cc}/gu,
+    (character) =>
+      `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
 }
 
 function categoryDifferences(payout: Payout, currency: string): string[] {
@@ -101,13 +109,5 @@ export function formatHumanPayoutReport(report: PayoutReport): string {
       return [`${prefix}: ${issue}`];
     });
   });
-  return lines
-    .map((line) =>
-      line.replace(
-        /\p{Cc}/gu,
-        (character) =>
-          `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
-      ),
-    )
-    .join('\n');
+  return lines.map(escapeControlCharacters).join('\n');
 }

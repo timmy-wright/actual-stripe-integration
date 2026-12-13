@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   APIAccountEntity,
   APICategoryEntity,
@@ -260,6 +261,22 @@ export type ActualPayoutData =
       categories: APICategoryEntity[];
       categoryGroups: APICategoryGroupEntity[];
     };
+export type ValidActualPayoutData = Extract<ActualPayoutData, { valid: true }>;
+export class ActualStateError extends Error {}
+
+export type ActualCategoryChange = {
+  expectedTransaction: ActualTransaction;
+  partId: string;
+  categoryId: string;
+};
+export type ActualPayoutSession = {
+  read(): Promise<ActualPayoutData>;
+  sync(): Promise<void>;
+  applyCategory(change: ActualCategoryChange): Promise<{
+    status: 'applied' | 'stale';
+    data: ValidActualPayoutData;
+  }>;
+};
 
 async function readReferences(api: ActualSdk, config: IntegrationConfig) {
   const accounts = await api.getAccounts();
@@ -287,36 +304,166 @@ export async function readActualPayoutData(
   connection: ActualConnection,
   range: { from: string; to: string },
 ): Promise<ActualPayoutData> {
-  return withActualBudget(connection, async (api) => {
-    const { result, categories, groups } = await readReferences(api, config);
-    if (!result.valid) return result;
-    const categoryGroups =
-      config.version === 1 ? await api.getCategoryGroups() : groups;
-    const transactions = await api.getTransactions(
-      result.config.actual.accountId,
-      range.from,
-      range.to,
-    );
-    const payees = await api.getPayees();
-    return { ...result, transactions, payees, categories, categoryGroups };
+  return withActualBudget(connection, (api) =>
+    readPayoutData(api, config, range),
+  );
+}
+
+async function readPayoutData(
+  api: ActualSdk,
+  config: IntegrationConfig,
+  range: { from: string; to: string },
+): Promise<ActualPayoutData> {
+  const { result, categories, groups } = await readReferences(api, config);
+  if (!result.valid) return result;
+  const categoryGroups =
+    config.version === 1 ? await api.getCategoryGroups() : groups;
+  const transactions = await api.getTransactions(
+    result.config.actual.accountId,
+    range.from,
+    range.to,
+  );
+  const payees = await api.getPayees();
+  return { ...result, transactions, payees, categories, categoryGroups };
+}
+
+export function actualTransactionFamily(
+  data: ValidActualPayoutData,
+  id: string,
+) {
+  const transaction = data.transactions.find(
+    (transaction) =>
+      transaction.id === id && !transaction._deleted && !transaction.tombstone,
+  );
+  if (!transaction) return undefined;
+  return transaction.is_parent
+    ? {
+        ...transaction,
+        subtransactions:
+          transaction.subtransactions ??
+          data.transactions.filter(
+            (child) =>
+              child.parent_id === transaction.id &&
+              !child._deleted &&
+              !child.tombstone,
+          ),
+      }
+    : transaction;
+}
+
+export function withActualPayoutSession<T>(
+  config: IntegrationConfig,
+  connection: ActualConnection,
+  range: { from: string; to: string },
+  operation: (session: ActualPayoutSession) => Promise<T>,
+): Promise<T> {
+  return withActualBudget(connection, async (api, guard) => {
+    async function read() {
+      guard.stage('reading budget data');
+      return readPayoutData(api, config, range);
+    }
+    async function readValid() {
+      const data = await read();
+      if (!data.valid)
+        throw new ActualStateError(
+          'Actual configuration is no longer valid; no replacement category was inferred.',
+        );
+      return data;
+    }
+    async function sync() {
+      guard.stage('syncing the budget');
+      // The SDK may join an older in-flight sync; follow it with a fresh one.
+      await api.sync();
+      await api.sync();
+    }
+    return operation({
+      read,
+      sync,
+      async applyCategory({ expectedTransaction, partId, categoryId }) {
+        const before = await readValid();
+        const transaction = actualTransactionFamily(
+          before,
+          expectedTransaction.id,
+        );
+        const part = transaction?.subtransactions?.find(
+          (part) => part.id === partId,
+        );
+        const category = before.categories.find(
+          (category) => category.id === categoryId,
+        );
+        if (
+          !transaction?.is_parent ||
+          !isDeepStrictEqual(transaction, expectedTransaction) ||
+          !part?.is_child ||
+          part.parent_id !== transaction.id ||
+          part.account !== transaction.account ||
+          !category ||
+          !before.categoryGroups.some((group) => group.id === category.group_id)
+        ) {
+          return { status: 'stale', data: before };
+        }
+        const transactionId = transaction.id;
+        const expected = structuredClone(transaction);
+        const changed = expected.subtransactions?.find(
+          (part) => part.id === partId,
+        );
+        if (!changed)
+          throw new ActualStateError(
+            'Actual split part disappeared before the category change.',
+          );
+        changed.category = categoryId;
+        guard.writing();
+        await api.updateTransaction(partId, { category: categoryId });
+        async function verify() {
+          const data = await readValid();
+          guard.stage('verifying the category-only change');
+          if (
+            !isDeepStrictEqual(
+              actualTransactionFamily(data, transactionId),
+              expected,
+            )
+          ) {
+            throw new ActualStateError(
+              'Actual category update could not be verified without other transaction changes. Stop and review the budget before retrying.',
+            );
+          }
+          return data;
+        }
+        await verify();
+        await sync();
+        const data = await verify();
+        guard.verified();
+        return { status: 'applied', data };
+      },
+    });
   });
 }
 
+type BudgetGuard = {
+  stage(value: string): void;
+  writing(): void;
+  verified(): void;
+};
+
 async function withActualBudget<T>(
   connection: ActualConnection,
-  read: (api: ActualSdk) => Promise<T>,
+  read: (api: ActualSdk, guard: BudgetGuard) => Promise<T>,
 ): Promise<T> {
   let api: ActualSdk | undefined;
+  let budgetControl: Awaited<ReturnType<ActualSdk['init']>> | undefined;
   let directory: string | undefined;
   let stage = 'loading the SDK';
   const errors: Error[] = [];
   let result: { value: T } | undefined;
+  let writeAttempted = false;
+  let uncertainWrite = false;
+  let shutdownFailed = false;
   try {
     api = await import('@actual-app/api');
     stage = 'creating the temporary budget directory';
     directory = await mkdtemp(join(tmpdir(), 'actual-stripe-validation-'));
     stage = 'connecting to the server';
-    await api.init({
+    budgetControl = await api.init({
       dataDir: directory,
       serverURL: connection.serverURL,
       password: connection.password,
@@ -330,18 +477,63 @@ async function withActualBudget<T>(
         : { password: connection.encryptionPassword },
     );
     stage = 'reading budget data';
-    result = { value: await read(api) };
+    result = {
+      value: await read(api, {
+        stage(value) {
+          stage = value;
+        },
+        writing() {
+          if (!budgetControl)
+            throw new ActualStateError(
+              'Actual SDK budget control is unavailable; no category update was attempted.',
+            );
+          stage = 'updating a split category';
+          writeAttempted = true;
+          uncertainWrite = true;
+        },
+        verified() {
+          uncertainWrite = false;
+        },
+      }),
+    };
   } catch (error) {
-    errors.push(actualError(error, stage));
+    errors.push(
+      error instanceof ActualStateError ? error : actualError(error, stage),
+    );
   } finally {
     if (api) {
-      try {
-        await api.shutdown();
-      } catch (error) {
-        errors.push(actualError(error, 'shutting down the SDK'));
+      let safeToShutdown = true;
+      if (writeAttempted && budgetControl) {
+        try {
+          // SDK shutdown syncs implicitly; close first to prevent retrying a write.
+          await budgetControl.send('close-budget');
+        } catch (error) {
+          safeToShutdown = false;
+          shutdownFailed = true;
+          errors.push(
+            actualError(
+              error,
+              'closing the budget without syncing; automatic SDK shutdown was skipped to prevent an unverified upload',
+            ),
+          );
+        }
+      }
+      if (safeToShutdown) {
+        try {
+          await api.shutdown();
+        } catch (error) {
+          shutdownFailed = true;
+          errors.push(actualError(error, 'shutting down the SDK'));
+        }
       }
     }
-    if (directory) {
+    if (directory && (uncertainWrite || (writeAttempted && shutdownFailed))) {
+      errors.push(
+        new Error(
+          `Private Actual recovery copy retained at ${JSON.stringify(directory)}. The latest write may have reached the server; run read-only validation before retrying. This directory contains sensitive budget data.`,
+        ),
+      );
+    } else if (directory) {
       try {
         await rm(directory, { recursive: true, force: true });
       } catch (error) {

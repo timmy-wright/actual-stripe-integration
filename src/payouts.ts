@@ -5,7 +5,7 @@ import { type DateRange, parseDateRange } from './dates.js';
 import { buildPreview, type Movement, sumAmounts } from './preview.js';
 import { collectMovements } from './stripe.js';
 
-type PayoutBatch = {
+export type PayoutBatch = {
   payout: Stripe.Payout;
   movements: Movement[];
   issues: string[];
@@ -198,7 +198,7 @@ function candidatesFor(
     .map((candidate) => ({ candidate, method: 'amount-date' }));
 }
 
-export function buildPayoutReport(
+export function analyzePayouts(
   batches: PayoutBatch[],
   actual: Extract<ActualPayoutData, { valid: true }>,
   config: IdConfig,
@@ -212,7 +212,11 @@ export function buildPayoutReport(
   const groups = new Map(
     actual.categoryGroups.map((group) => [group.id, group]),
   );
-  function displayCategories(totals: CategoryTotal[], issues: string[]) {
+  function displayCategories(
+    totals: CategoryTotal[],
+    issues: string[],
+    blockers: string[],
+  ) {
     return totals.map(({ categoryId, amount }) => {
       const category = categories.get(categoryId);
       const group = category ? groups.get(category.group_id) : undefined;
@@ -222,7 +226,10 @@ export function buildPayoutReport(
       } else if (!group) {
         issue = `Actual category group ${JSON.stringify(category.group_id)} not found for category ${JSON.stringify(category.name)}.`;
       }
-      if (issue && !issues.includes(issue)) issues.push(issue);
+      if (issue && !issues.includes(issue)) {
+        issues.push(issue);
+        blockers.push(issue);
+      }
       return {
         categoryGroup: group?.name ?? null,
         categoryName: category?.name ?? null,
@@ -273,15 +280,20 @@ export function buildPayoutReport(
         (uses.get(candidate.transaction.id) ?? 0) + 1,
       );
   }
-  const payouts = batches.map((batch, index) => {
+  const analyses = batches.map((batch, index) => {
     const issues = [...batch.issues];
+    const blockers = [...batch.issues];
+    function block(issue: string) {
+      issues.push(issue);
+      blockers.push(issue);
+    }
     let expectedCategories: CategoryTotal[] = [];
     let allocationComplete = false;
     const foreignMovements = batch.movements.some(
       (movement) => movement.currency !== currency,
     );
     if (foreignMovements)
-      issues.push(
+      block(
         'Payout contains ledger entries in a different currency; no FX conversion inferred.',
       );
     const canAllocate = batch.issues.length === 0 && !foreignMovements;
@@ -292,23 +304,19 @@ export function buildPayoutReport(
         movementRange(batch.movements, range),
       );
       for (const movement of allocation.movements)
-        issues.push(
-          ...movement.issues.map((issue) => `${movement.id}: ${issue}`),
-        );
+        movement.issues.forEach((issue) => block(`${movement.id}: ${issue}`));
       if (allocation.needsReview && issues.length === 0)
-        issues.push('Stripe allocation requires review.');
+        block('Stripe allocation requires review.');
       if (
         sumAmounts(batch.movements.map((movement) => movement.net)) !==
         batch.payout.amount
       )
-        issues.push(
-          'Itemised Stripe net does not reconcile to the payout amount.',
-        );
+        block('Itemised Stripe net does not reconcile to the payout amount.');
       const entries = allocation.movements.flatMap(
         (movement) => movement.entries,
       );
       if (entries.some((entry) => !entry.categoryId))
-        issues.push('Stripe contains activity without a verifiable category.');
+        block('Stripe contains activity without a verifiable category.');
       expectedCategories = categoryTotals(entries);
       allocationComplete = issues.length === 0;
     }
@@ -316,8 +324,9 @@ export function buildPayoutReport(
     const selected = choices.length === 1 ? choices[0] : undefined;
     const transaction = selected?.candidate.transaction;
     let actualCategories: CategoryTotal[] = [];
+    let lines: ActualTransaction[] = [];
     if (!transaction) {
-      issues.push(
+      block(
         choices.length === 0
           ? payoutIssueMessages.missingActual
           : 'Multiple Actual deposits match this payout.',
@@ -327,14 +336,14 @@ export function buildPayoutReport(
         selected.candidate.references.size > 1 ||
         uses.get(transaction.id) !== 1
       )
-        issues.push(
+        block(
           'Conflicting or ambiguous payout references; an Actual deposit cannot satisfy multiple payouts.',
         );
       if (transaction.amount !== batch.payout.amount)
-        issues.push(
+        block(
           `Deposit amount differs: expected ${batch.payout.amount}, actual ${transaction.amount}.`,
         );
-      const lines = transaction.is_parent
+      lines = transaction.is_parent
         ? (transaction.subtransactions ??
           actual.transactions.filter(
             (child) =>
@@ -344,9 +353,9 @@ export function buildPayoutReport(
           ))
         : [transaction];
       if (sumAmounts(lines.map((line) => line.amount)) !== transaction.amount)
-        issues.push('Actual split total does not equal the deposit amount.');
+        block('Actual split total does not equal the deposit amount.');
       if (transaction.transfer_id || lines.some((line) => line.transfer_id))
-        issues.push(
+        block(
           'Deposit is coded as a transfer rather than categorised income and fees.',
         );
       if (lines.some((line) => !line.category || line.is_parent))
@@ -366,12 +375,14 @@ export function buildPayoutReport(
     const displayedExpectedCategories = displayCategories(
       expectedCategories,
       issues,
+      blockers,
     );
     const displayedActualCategories = displayCategories(
       actualCategories,
       issues,
+      blockers,
     );
-    return {
+    const report = {
       payoutId: batch.payout.id,
       arrivalDate: new Date(batch.payout.arrival_date * 1000)
         .toISOString()
@@ -391,8 +402,10 @@ export function buildPayoutReport(
       actualCategories: displayedActualCategories,
       issues,
     };
+    return { report, transaction, lines, expectedCategories, blockers };
   });
-  return {
+  const payouts = analyses.map((analysis) => analysis.report);
+  const report = {
     mode: 'validate-payouts',
     accountId: config.actual.accountId,
     currency,
@@ -410,4 +423,11 @@ export function buildPayoutReport(
     needsReview: payouts.some((payout) => payout.status !== 'valid'),
     payouts,
   };
+  return { report, analyses };
 }
+
+export function buildPayoutReport(...args: Parameters<typeof analyzePayouts>) {
+  return analyzePayouts(...args).report;
+}
+
+export type PayoutReport = ReturnType<typeof buildPayoutReport>;

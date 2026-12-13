@@ -1,8 +1,9 @@
 # Actual Stripe Integration
 
-Read-only TypeScript CLI for previewing Stripe activity as categorised Actual
+TypeScript CLI for previewing Stripe activity and validating categorised Actual
 Budget entries. Receipts are mapped by Stripe product or configured application
-and event metadata; recorded Stripe fees are shown separately.
+and event metadata; recorded Stripe fees are shown separately. Commands are
+read-only by default; `validate-payouts --fix` offers confirmed category changes.
 
 **No command imports transactions.** `validate-actual`, `validate-payouts`, and version 2/3 `preview`
 read Actual accounts, category groups, and categories. The preview is a
@@ -275,9 +276,58 @@ Category amounts are shown as currency decimals. Successful and empty selections
 get short summaries. JSON remains the default, and exit codes and error handling
 are unchanged.
 
-No transactions, splits, payees, or categories are changed. The temporary
-budget is removed after success or a handled failure; abrupt termination can
-leave a temporary copy. Reports contain private financial information.
+Without `--fix`, no transactions, splits, payees, or categories are changed.
+The temporary budget is removed after success or a handled read-only failure;
+abrupt termination can leave a temporary copy. Reports contain private financial
+information.
+
+### Confirm category fixes
+
+Add `--fix` to offer category changes for existing split parts, including
+uncategorised parts:
+
+```sh
+node --env-file=.env dist/cli.js validate-payouts \
+  --config config.yaml --currency NZD \
+  --from 2026-01-05 --to 2026-01-06 --human-output --fix
+```
+
+Each prompt identifies the payout/date, matching method, Actual transaction
+and part IDs, amount, and current and proposed category group/name. Enter
+`yes` to apply that change, `no` or an empty answer to decline, or `quit`
+to stop. EOF and Ctrl-C stop further proposals. Previously confirmed changes
+are not rolled back. Interactive stdin and stderr are required; there is no
+confirmation-bypass flag.
+
+The first rule requires a unique payout-ID or supported bank-reference match;
+amount/date-only matches cannot be fixed. The Stripe allocation must be complete,
+and deposit and split amounts must already reconcile. A part's signed amount
+must identify exactly one expected category total. The complete proposed set
+must reconcile before any changes are offered. Ambiguous amounts, unsupported
+allocations, transfers, invalid references, and changes requiring different
+amounts or split structure are left for manual review.
+
+Only the selected category field changes. The command never creates/deletes
+parts or transactions, changes money, or writes to Stripe. It syncs and checks
+fresh Actual state after confirmation, then verifies and syncs each change.
+Avoid editing these deposits while it runs: the SDK has no atomic
+compare-and-swap protection against concurrent edits. Stale proposals are
+skipped rather than applied to changed data.
+
+Prompts and progress go to stderr. JSON stdout contains the final validation
+report and a `fixes` object with individual outcomes and skipped-payout reasons;
+`--human-output` shows a short fix summary followed by the final audit.
+Declining some changes may leave a payout needing review. Exit `0` means the
+final audit passes, `2` means review remains or the run was cancelled, and `1`
+means an operational/input failure.
+
+If a write or sync cannot be verified, the command stops and reports verified
+progress and the uncertain change. **A failed request may still have reached
+the server.** Run the same command **without `--fix`** before retrying.
+The error identifies a retained private recovery-budget directory when a write
+is uncertain or SDK shutdown fails after writing. Keep it until the outcome is
+resolved, then remove that specific directory; it contains sensitive budget
+data. Successful runs remove their temporary copy.
 
 ## Preview Stripe activity
 

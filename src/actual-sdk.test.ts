@@ -4,7 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as api from '@actual-app/api';
 import { expect, it, vi } from 'vitest';
-import { readActualPayoutData, validateActual } from './actual.js';
+import {
+  readActualPayoutData,
+  validateActual,
+  withActualPayoutSession,
+} from './actual.js';
 import { type IntegrationConfig } from './config.js';
 import { parseDateRange } from './dates.js';
 import { buildPayoutReport, collectPayouts } from './payouts.js';
@@ -14,9 +18,17 @@ const fixture = vi.hoisted(
   (): {
     budget: Uint8Array;
     directories: Set<string>;
+    observeShutdown: boolean;
+    shutdownBudgetOpen: boolean;
+    shutdownSyncs: number;
+    restoreShutdownTransport: (() => void) | undefined;
   } => ({
     budget: new Uint8Array(),
     directories: new Set<string>(),
+    observeShutdown: false,
+    shutdownBudgetOpen: false,
+    shutdownSyncs: 0,
+    restoreShutdownTransport: undefined,
   }),
 );
 
@@ -27,7 +39,24 @@ vi.mock('@actual-app/api', async (importOriginal) => {
     init: async (options: Parameters<typeof actual.init>[0]) => {
       assert.ok(options?.dataDir);
       fixture.directories.add(options.dataDir);
-      return actual.init({ dataDir: options.dataDir, verbose: false });
+      const library = await actual.init({
+        dataDir: options.dataDir,
+        verbose: false,
+      });
+      if (fixture.observeShutdown) {
+        fixture.shutdownBudgetOpen = true;
+        const send = library.send;
+        const transport = vi
+          .spyOn(library, 'send')
+          .mockImplementation(async (name, args) => {
+            if (name === 'close-budget') fixture.shutdownBudgetOpen = false;
+            if (name === 'sync' && fixture.shutdownBudgetOpen)
+              fixture.shutdownSyncs++;
+            return send(name, args);
+          });
+        fixture.restoreShutdownTransport = () => transport.mockRestore();
+      }
+      return library;
     },
     downloadBudget: async (syncId: string) => {
       expect(syncId).toBe('synthetic-budget-sync-id');
@@ -241,6 +270,185 @@ it('validates a real SDK budget, including hidden/closed entities and deleted re
       fetch.mockRestore();
       await Promise.all(
         [...new Set([...fixture.directories, seedDirectory])].map((directory) =>
+          rm(directory, { recursive: true, force: true }),
+        ),
+      );
+    }
+  }
+}, 30_000);
+
+it('closes an uncertain write before the genuine SDK shutdown can upload it again', async () => {
+  const seedDirectory = await mkdtemp(
+    join(tmpdir(), 'actual-stripe-recovery-test-'),
+  );
+  const directories = new Set([seedDirectory]);
+  const fetch = vi
+    .spyOn(globalThis, 'fetch')
+    .mockRejectedValue(new Error('SDK fixture must not make network requests'));
+  let restoreSync: (() => void) | undefined;
+  try {
+    await api.init({ dataDir: seedDirectory, verbose: false });
+    let accountId = '';
+    let categoryId = '';
+    await api.runImport('Synthetic recovery budget', async () => {
+      accountId = await api.createAccount({ name: 'Stripe' }, 0);
+      const group = await api.createCategoryGroup({
+        name: 'Synthetic recovery categories',
+      });
+      categoryId = await api.createCategory({
+        name: 'Membership',
+        group_id: group,
+      });
+      await api.addTransactions(
+        accountId,
+        [
+          {
+            date: '2026-01-05',
+            amount: 9500,
+            notes: 'po_synthetic',
+            subtransactions: [
+              { amount: 10000 },
+              { amount: -500, category: categoryId },
+            ],
+          },
+        ],
+        { runTransfers: false, learnCategories: false },
+      );
+    });
+    fixture.budget = await api.exportBudget();
+    await api.shutdown();
+    const previousDirectories = new Set(fixture.directories);
+    fixture.observeShutdown = true;
+    fixture.shutdownSyncs = 0;
+    const sync = vi
+      .spyOn(api, 'sync')
+      .mockRejectedValue(new Error('synthetic uncertain sync'));
+    restoreSync = () => sync.mockRestore();
+    await expect(
+      withActualPayoutSession(
+        {
+          version: 1,
+          actual: { accountId, feesCategoryId: categoryId },
+          products: { prod_membership: categoryId },
+        },
+        {
+          serverURL: 'https://unused.example.test',
+          password: 'synthetic-password',
+          syncId: 'synthetic-budget-sync-id',
+        },
+        { from: '2026-01-05', to: '2026-01-05' },
+        async (session) => {
+          const data = await session.read();
+          assert.ok(data.valid);
+          const transaction = data.transactions[0];
+          const part = transaction?.subtransactions?.[0];
+          assert.ok(transaction && part);
+          return session.applyCategory({
+            expectedTransaction: transaction,
+            partId: part.id,
+            categoryId,
+          });
+        },
+      ),
+    ).rejects.toThrow(/sync/);
+    for (const directory of fixture.directories) {
+      if (!previousDirectories.has(directory)) {
+        directories.add(directory);
+        await expect(access(directory)).resolves.toBeUndefined();
+      }
+    }
+    expect(fixture.shutdownSyncs).toBe(0);
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    fixture.observeShutdown = false;
+    fixture.restoreShutdownTransport?.();
+    fixture.restoreShutdownTransport = undefined;
+    restoreSync?.();
+    try {
+      await api.shutdown();
+    } finally {
+      fetch.mockRestore();
+      await Promise.all(
+        [...directories].map((directory) =>
+          rm(directory, { recursive: true, force: true }),
+        ),
+      );
+    }
+  }
+}, 30_000);
+
+it('persists a category-only split-child update without changing its parent or siblings', async () => {
+  const seedDirectory = await mkdtemp(
+    join(tmpdir(), 'actual-stripe-write-test-'),
+  );
+  const reopenDirectory = await mkdtemp(
+    join(tmpdir(), 'actual-stripe-reopen-test-'),
+  );
+  const fetch = vi
+    .spyOn(globalThis, 'fetch')
+    .mockRejectedValue(new Error('SDK fixture must not make network requests'));
+  try {
+    await api.init({ dataDir: seedDirectory, verbose: false });
+    let accountId = '';
+    let categoryId = '';
+    await api.runImport('Synthetic category-write budget', async () => {
+      accountId = await api.createAccount({ name: 'Stripe' }, 0);
+      const group = await api.createCategoryGroup({
+        name: 'Synthetic write categories',
+      });
+      categoryId = await api.createCategory({
+        name: 'Membership',
+        group_id: group,
+      });
+      await api.addTransactions(
+        accountId,
+        [
+          {
+            date: '2026-01-05',
+            amount: 9500,
+            notes: 'po_synthetic',
+            subtransactions: [
+              { amount: 10000, notes: 'Uncategorised income' },
+              {
+                amount: -500,
+                category: categoryId,
+                notes: 'Preserved sibling',
+              },
+            ],
+          },
+        ],
+        { runTransfers: false, learnCategories: false },
+      );
+    });
+    const before = (
+      await api.getTransactions(accountId, '2026-01-05', '2026-01-05')
+    )[0];
+    assert.ok(before);
+    const part = before.subtransactions?.[0];
+    assert.ok(part);
+    await api.updateTransaction(part.id, { category: categoryId });
+    const expected = structuredClone(before);
+    const expectedPart = expected.subtransactions?.[0];
+    assert.ok(expectedPart);
+    expectedPart.category = categoryId;
+    expect(
+      (await api.getTransactions(accountId, '2026-01-05', '2026-01-05'))[0],
+    ).toEqual(expected);
+    const exported = await api.exportBudget();
+    await api.shutdown();
+    await api.init({ dataDir: reopenDirectory, verbose: false });
+    await api.importBudget(exported);
+    expect(
+      (await api.getTransactions(accountId, '2026-01-05', '2026-01-05'))[0],
+    ).toEqual(expected);
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    try {
+      await api.shutdown();
+    } finally {
+      fetch.mockRestore();
+      await Promise.all(
+        [seedDirectory, reopenDirectory].map((directory) =>
           rm(directory, { recursive: true, force: true }),
         ),
       );

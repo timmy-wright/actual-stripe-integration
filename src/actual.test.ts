@@ -3,8 +3,14 @@ import { access, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readActualConnection, validateActual } from './actual.js';
+import {
+  readActualConnection,
+  readActualPayoutData,
+  validateActual,
+} from './actual.js';
 import { runCli } from './cli.js';
+import { parseDateRange } from './dates.js';
+import { collectPayouts, payoutSearchRange } from './payouts.js';
 import { type IdConfig, type NameConfig } from './config.js';
 import * as stripeAdapter from './stripe.js';
 import { createPayoutFixture, payout } from './test/payout-fixture.js';
@@ -17,8 +23,12 @@ import {
 } from './test/stripe-fixture.js';
 
 type ActualSdk = typeof import('@actual-app/api');
+type BudgetControl = Pick<Awaited<ReturnType<ActualSdk['init']>>, 'send'>;
 const sdk = vi.hoisted(() => ({
-  init: vi.fn<(options: Parameters<ActualSdk['init']>[0]) => Promise<void>>(),
+  init: vi.fn<
+    (options: Parameters<ActualSdk['init']>[0]) => Promise<BudgetControl>
+  >(),
+  send: vi.fn<BudgetControl['send']>(),
   downloadBudget: vi.fn<ActualSdk['downloadBudget']>(),
   getAccounts: vi.fn<ActualSdk['getAccounts']>(),
   getCategories: vi.fn<ActualSdk['getCategories']>(),
@@ -26,6 +36,8 @@ const sdk = vi.hoisted(() => ({
   getTransactions: vi.fn<ActualSdk['getTransactions']>(),
   getPayees: vi.fn<ActualSdk['getPayees']>(),
   shutdown: vi.fn<ActualSdk['shutdown']>(),
+  sync: vi.fn<ActualSdk['sync']>(),
+  updateTransaction: vi.fn<ActualSdk['updateTransaction']>(),
 }));
 vi.mock('@actual-app/api', () => sdk);
 
@@ -85,6 +97,7 @@ beforeEach(() => {
       join(directory, 'synthetic-budget'),
       'private fixture data',
     );
+    return { send: sdk.send };
   });
   sdk.downloadBudget.mockResolvedValue(undefined);
   sdk.getAccounts.mockResolvedValue([
@@ -125,6 +138,8 @@ beforeEach(() => {
     { id: 'income', name: 'Income', hidden: false, is_income: true },
   ]);
   sdk.shutdown.mockResolvedValue(undefined);
+  sdk.sync.mockResolvedValue(undefined);
+  sdk.send.mockResolvedValue(undefined);
   sdk.getTransactions.mockResolvedValue([]);
   sdk.getPayees.mockResolvedValue([]);
 });
@@ -175,6 +190,485 @@ function deposit(
   };
 }
 
+async function payoutFixFixture(
+  options: Parameters<typeof createPayoutFixture>[0] = {},
+) {
+  const server = await createPayoutFixture(options);
+  try {
+    const range = parseDateRange('2026-01-01', '2026-02-01');
+    const actual = await readActualPayoutData(
+      config,
+      connection,
+      payoutSearchRange(range, 3),
+    );
+    assert.ok(actual.valid);
+    const batches = await collectPayouts(server.stripe, range, 'nzd');
+    return {
+      actual,
+      referenceConfig: actual.config,
+      context: {
+        batches,
+        config,
+        range,
+        currency: 'nzd',
+        dateToleranceDays: 3,
+      },
+    };
+  } finally {
+    await server.close();
+  }
+}
+
+describe('category fix planning', () => {
+  async function plan(options: Parameters<typeof createPayoutFixture>[0] = {}) {
+    const { actual, context } = await payoutFixFixture(options);
+    const { planPayoutFixes } = await import('./fix-rules.js');
+    return planPayoutFixes(context, actual);
+  }
+
+  it.each(['', 'conference-category-id'])(
+    'proposes only a wrong or uncategorised existing part (%s)',
+    async (category) => {
+      const transaction = deposit();
+      const part = transaction.subtransactions[0];
+      assert.ok(part);
+      part.category = category;
+      const original = structuredClone(transaction);
+      sdk.getTransactions.mockResolvedValue([transaction]);
+      const result = await plan();
+      expect(result.proposals).toMatchObject([
+        {
+          ruleId: 'split-part-category',
+          payoutId: 'po_first',
+          partId: 'actual_member',
+          amount: 5000,
+          to: {
+            categoryId: 'membership-category-id',
+            categoryGroup: 'Income',
+            categoryName: 'Membership',
+          },
+        },
+      ]);
+      expect(transaction).toEqual(original);
+    },
+  );
+
+  it('can correct swapped labels and uncategorised negative fees', async () => {
+    const transaction = deposit();
+    transaction.subtransactions.forEach((part) => {
+      part.category =
+        part.id === 'actual_member'
+          ? 'conference-category-id'
+          : part.id === 'actual_conference'
+            ? 'membership-category-id'
+            : '';
+    });
+    sdk.getTransactions.mockResolvedValue([transaction]);
+    expect(
+      (await plan()).proposals.map((proposal) => [
+        proposal.partId,
+        proposal.to.categoryId,
+      ]),
+    ).toEqual([
+      ['actual_member', 'membership-category-id'],
+      ['actual_conference', 'conference-category-id'],
+      ['actual_fee', 'stripe-fees-category-id'],
+    ]);
+  });
+
+  it('leaves already valid deposits unchanged', async () => {
+    sdk.getTransactions.mockResolvedValue([deposit()]);
+    expect((await plan()).proposals).toEqual([]);
+  });
+
+  it.each([
+    'heuristic',
+    'ambiguous',
+    'conflicting-reference',
+    'duplicate-child',
+    'split-total',
+    'deposit-amount',
+    'transfer',
+    'unsplit',
+    'missing',
+    'unmatched-amount',
+    'missing-category',
+    'missing-group',
+    'transfer-payee',
+    'invalid-child',
+  ])('does not propose unsafe changes: %s', async (scenario) => {
+    const transaction = deposit();
+    const member = transaction.subtransactions[0];
+    assert.ok(member);
+    member.category = '';
+    if (scenario === 'heuristic') transaction.imported_payee = 'Stripe';
+    if (scenario === 'conflicting-reference')
+      transaction.imported_payee += ' po_other';
+    if (scenario === 'duplicate-child') {
+      const conference = transaction.subtransactions[1];
+      assert.ok(conference);
+      conference.id = member.id;
+    }
+    if (scenario === 'split-total') member.amount += 1;
+    if (scenario === 'deposit-amount') transaction.amount += 1;
+    if (scenario === 'transfer')
+      Object.assign(member, { transfer_id: 'transfer_fixture' });
+    if (scenario === 'unsplit')
+      Object.assign(transaction, {
+        is_parent: false,
+        subtransactions: undefined,
+      });
+    if (scenario === 'unmatched-amount') {
+      member.amount += 1;
+      const conference = transaction.subtransactions[1];
+      assert.ok(conference);
+      conference.amount -= 1;
+    }
+    if (scenario === 'missing-category') member.category = 'deleted_category';
+    if (scenario === 'missing-group')
+      sdk.getCategoryGroups.mockResolvedValue([]);
+    if (scenario === 'transfer-payee') {
+      Object.assign(member, { payee: 'transfer_payee' });
+      sdk.getPayees.mockResolvedValue([
+        {
+          id: 'transfer_payee',
+          name: 'Transfer',
+          transfer_acct: 'other_account',
+        },
+      ]);
+    }
+    if (scenario === 'invalid-child') member.parent_id = 'other_parent';
+    sdk.getTransactions.mockResolvedValue(
+      scenario === 'missing'
+        ? []
+        : scenario === 'ambiguous'
+          ? [transaction, deposit({ id: 'competing_deposit' })]
+          : [transaction],
+    );
+    expect((await plan()).proposals).toEqual([]);
+  });
+
+  it('requires complete Stripe allocation', async () => {
+    const transaction = deposit();
+    transaction.subtransactions.forEach((part) => {
+      part.category = '';
+    });
+    sdk.getTransactions.mockResolvedValue([transaction]);
+    expect((await plan({ noCheckout: true })).proposals).toEqual([]);
+  });
+
+  it('does not choose between categories with equal expected amounts', async () => {
+    const transaction = deposit();
+    transaction.subtransactions.forEach((part) => {
+      if (part.amount > 0) {
+        part.amount = 7500;
+        part.category = '';
+      }
+    });
+    sdk.getTransactions.mockResolvedValue([transaction]);
+    expect(
+      (
+        await plan({
+          checkoutLines: [
+            checkoutLine('li_member', 'prod_membership', 7500),
+            checkoutLine('li_conference', 'prod_conference', 7500),
+          ],
+        })
+      ).proposals,
+    ).toEqual([]);
+  });
+
+  it('compares category IDs even when display names are identical', async () => {
+    const categories = await sdk.getCategories();
+    sdk.getCategories.mockResolvedValue(
+      categories.map((category) =>
+        category.group_id === 'income'
+          ? { ...category, name: 'Same label' }
+          : category,
+      ),
+    );
+    const transaction = deposit();
+    const part = transaction.subtransactions[0];
+    assert.ok(part);
+    part.category = 'conference-category-id';
+    sdk.getTransactions.mockResolvedValue([transaction]);
+    expect((await plan()).proposals[0]?.to.categoryId).toBe(
+      'membership-category-id',
+    );
+  });
+
+  it('does not fix foreign-currency ledger entries', async () => {
+    const transaction = deposit();
+    transaction.subtransactions.forEach((part) => {
+      part.category = '';
+    });
+    sdk.getTransactions.mockResolvedValue([transaction]);
+    expect(
+      (await plan({ balances: [balance({ currency: 'aud' })] })).proposals,
+    ).toEqual([]);
+  });
+});
+
+describe('guarded Actual category writes', () => {
+  let remote: ReturnType<typeof deposit>;
+  beforeEach(() => {
+    remote = deposit();
+    const part = remote.subtransactions[0];
+    assert.ok(part);
+    part.category = '';
+    sdk.getTransactions.mockImplementation(async () =>
+      structuredClone([remote]),
+    );
+    sdk.updateTransaction.mockImplementation(async (id, fields) => {
+      const part = remote.subtransactions.find((part) => part.id === id);
+      assert.ok(part);
+      assert.equal(typeof fields.category, 'string');
+      Object.assign(part, fields);
+      return [];
+    });
+  });
+
+  async function apply(expected = structuredClone(remote)) {
+    const adapter = await import('./actual.js');
+    return adapter.withActualPayoutSession(
+      config,
+      connection,
+      { from: '2026-01-02', to: '2026-02-04' },
+      (session) =>
+        session.applyCategory({
+          expectedTransaction: expected,
+          partId: 'actual_member',
+          categoryId: 'membership-category-id',
+        }),
+    );
+  }
+
+  it('changes only the approved part category, syncs and removes its private copy', async () => {
+    const expected = structuredClone(remote);
+    const part = expected.subtransactions[0];
+    assert.ok(part);
+    part.category = 'membership-category-id';
+    const result = await apply();
+    expect(result.status).toBe('applied');
+    expect(remote).toEqual(expected);
+    expect(sdk.updateTransaction).toHaveBeenCalledWith('actual_member', {
+      category: 'membership-category-id',
+    });
+    expect(sdk.sync).toHaveBeenCalled();
+    assert.ok(directory);
+    await expect(access(directory)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('rejects a stale parent without any mutation', async () => {
+    const old = structuredClone(remote);
+    remote.amount += 1;
+    expect((await apply(old)).status).toBe('stale');
+    expect(sdk.updateTransaction).not.toHaveBeenCalled();
+  });
+
+  it('starts a fresh post-write sync even when the first call joins an older in-flight sync', async () => {
+    let server = structuredClone(remote);
+    let postWriteSyncs = 0;
+    sdk.sync.mockImplementation(async () => {
+      if (sdk.updateTransaction.mock.calls.length && ++postWriteSyncs > 1)
+        server = structuredClone(remote);
+    });
+    await apply();
+    expect(server.subtransactions[0]?.category).toBe('membership-category-id');
+  });
+
+  it.each([
+    'update',
+    'sync',
+    'read-back',
+    'side-effect',
+    'unchanged',
+    'shutdown',
+    'close',
+  ])(
+    'retains a private recovery copy after a write failure: %s',
+    async (failure) => {
+      if (failure === 'update')
+        sdk.updateTransaction.mockRejectedValue(
+          new Error('synthetic write failure'),
+        );
+      if (failure === 'sync')
+        sdk.sync.mockRejectedValue(new Error('synthetic sync failure'));
+      if (failure === 'shutdown')
+        sdk.shutdown.mockRejectedValue(new Error('synthetic shutdown failure'));
+      if (failure === 'close')
+        sdk.send.mockRejectedValue(new Error('synthetic close failure'));
+      if (failure === 'unchanged') sdk.updateTransaction.mockResolvedValue([]);
+      if (failure === 'read-back')
+        sdk.updateTransaction.mockImplementation(async () => {
+          sdk.getTransactions.mockRejectedValue(
+            new Error('synthetic read failure'),
+          );
+          return [];
+        });
+      if (failure === 'side-effect')
+        sdk.updateTransaction.mockImplementation(async () => {
+          const part = remote.subtransactions[0];
+          assert.ok(part);
+          part.category = 'membership-category-id';
+          remote.amount += 1;
+          return [];
+        });
+      await expect(apply()).rejects.toThrow(/Actual|recovery/i);
+      assert.ok(directory);
+      await expect(access(directory)).resolves.toBeUndefined();
+      if (failure === 'close') expect(sdk.shutdown).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe('confirmed payout fixes', () => {
+  let remote: ReturnType<typeof deposit>;
+  beforeEach(() => {
+    remote = deposit();
+    const part = remote.subtransactions[0];
+    assert.ok(part);
+    part.category = '';
+    sdk.getTransactions.mockImplementation(async () =>
+      structuredClone([remote]),
+    );
+    sdk.updateTransaction.mockImplementation(async (id, fields) => {
+      const part = remote.subtransactions.find((part) => part.id === id);
+      assert.ok(part);
+      Object.assign(part, fields);
+      return [];
+    });
+  });
+
+  async function fix(
+    confirm: (
+      proposal: import('./fix-rules.js').CategoryFixProposal,
+    ) => Promise<import('./fix-rules.js').FixDecision>,
+  ) {
+    const { context, referenceConfig } = await payoutFixFixture();
+    const { runPayoutFixes } = await import('./fixes.js');
+    return runPayoutFixes({
+      config,
+      connection,
+      context,
+      referenceConfig,
+      confirm,
+      progress: () => {},
+    });
+  }
+
+  it.each(['yes', 'no', 'quit'] as const)(
+    'only writes an explicitly approved change (%s)',
+    async (decision) => {
+      const result = await fix(async () => decision);
+      expect(remote.subtransactions[0]?.category).toBe(
+        decision === 'yes' ? 'membership-category-id' : '',
+      );
+      expect(result.report.needsReview).toBe(decision !== 'yes');
+      expect(result.fixes.cancelled).toBe(decision === 'quit');
+      if (decision !== 'yes')
+        expect(sdk.updateTransaction).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    'amount',
+    'category-name',
+    'group-name',
+    'part-deleted',
+    'transfer',
+    'transfer-payee',
+    'competing-deposit',
+  ])('rejects a proposal changed during confirmation (%s)', async (change) => {
+    const result = await fix(async () => {
+      const part = remote.subtransactions[0];
+      assert.ok(part);
+      if (change === 'amount') part.amount += 1;
+      if (change === 'category-name') {
+        const categories = await sdk.getCategories();
+        sdk.getCategories.mockResolvedValue(
+          categories.map((category) => ({
+            ...category,
+            name: `${category.name} changed`,
+          })),
+        );
+      }
+      if (change === 'group-name') {
+        const groups = await sdk.getCategoryGroups();
+        sdk.getCategoryGroups.mockResolvedValue(
+          groups.map((group) => ({ ...group, name: `${group.name} changed` })),
+        );
+      }
+      if (change === 'part-deleted') remote.subtransactions.shift();
+      if (change === 'transfer')
+        Object.assign(part, { transfer_id: 'new_transfer' });
+      if (change === 'transfer-payee') {
+        Object.assign(part, { payee: 'transfer_payee' });
+        sdk.getPayees.mockResolvedValue([
+          {
+            id: 'transfer_payee',
+            name: 'Transfer',
+            transfer_acct: 'other_account',
+          },
+        ]);
+      }
+      if (change === 'competing-deposit')
+        sdk.getTransactions.mockImplementation(async () =>
+          structuredClone([remote, deposit({ id: 'competing' })]),
+        );
+      return 'yes';
+    });
+    expect(sdk.updateTransaction).not.toHaveBeenCalled();
+    expect(
+      result.fixes.changes.some((change) => change.status === 'stale'),
+    ).toBe(true);
+  });
+
+  it('does not re-prompt a declined action or claim a partially accepted swap is fixed', async () => {
+    const member = remote.subtransactions[0];
+    const conference = remote.subtransactions[1];
+    assert.ok(member && conference);
+    member.category = 'conference-category-id';
+    conference.category = 'membership-category-id';
+    let count = 0;
+    const result = await fix(async () => (++count === 1 ? 'no' : 'yes'));
+    expect(count).toBe(2);
+    expect(result.report.needsReview).toBe(true);
+    expect(result.fixes.changes.map((change) => change.status)).toEqual([
+      'declined',
+      'applied',
+    ]);
+  });
+
+  it('fails explicitly without writing if a configured category disappears', async () => {
+    await expect(
+      fix(async () => {
+        sdk.getCategories.mockResolvedValue([]);
+        return 'yes';
+      }),
+    ).rejects.toThrow(/configuration/);
+    expect(sdk.updateTransaction).not.toHaveBeenCalled();
+  });
+
+  it('reports verified partial progress and retains recovery data if a later write fails', async () => {
+    const conference = remote.subtransactions[1];
+    assert.ok(conference);
+    conference.category = '';
+    const update = sdk.updateTransaction.getMockImplementation();
+    assert.ok(update);
+    sdk.updateTransaction
+      .mockImplementationOnce(update)
+      .mockRejectedValueOnce(new Error('synthetic write failed'));
+    await expect(fix(async () => 'yes')).rejects.toThrow(
+      /after 1 verified.*unverified/,
+    );
+    expect(remote.subtransactions[0]?.category).toBe('membership-category-id');
+    expect(remote.subtransactions[1]?.category).toBe('');
+    assert.ok(directory);
+    await expect(access(directory)).resolves.toBeUndefined();
+  });
+});
+
 describe('payout validation CLI', () => {
   const payoutArgs = [
     'validate-payouts',
@@ -213,6 +707,141 @@ describe('payout validation CLI', () => {
       await server.close();
     }
   }
+
+  describe('interactive category fixes', () => {
+    let remote: ReturnType<typeof deposit>;
+    let confirm: import('vitest').Mock<
+      (
+        proposal: import('./fix-rules.js').CategoryFixProposal,
+      ) => Promise<import('./fix-rules.js').FixDecision>
+    >;
+    let close: import('vitest').Mock<() => void>;
+    beforeEach(async () => {
+      remote = deposit();
+      const part = remote.subtransactions[0];
+      assert.ok(part);
+      part.category = '';
+      sdk.getTransactions.mockImplementation(async () =>
+        structuredClone([remote]),
+      );
+      sdk.updateTransaction.mockImplementation(async (id, fields) => {
+        const part = remote.subtransactions.find((part) => part.id === id);
+        assert.ok(part);
+        Object.assign(part, fields);
+        return [];
+      });
+      confirm = vi.fn(async () => 'yes' as const);
+      close = vi.fn();
+      const prompts = await import('./fix-prompts.js');
+      vi.spyOn(prompts, 'assertInteractiveTerminal').mockImplementation(
+        () => {},
+      );
+      vi.spyOn(prompts, 'createFixPrompter').mockReturnValue({
+        confirm,
+        close,
+        progress: (message) => console.error(message),
+      });
+    });
+
+    it.each([false, true])(
+      'prints a final verified report (human: %s)',
+      async (human) => {
+        const result = await audit({}, [
+          '--fix',
+          ...(human ? ['--human-output'] : []),
+        ]);
+        expect(result.code).toBe(0);
+        expect(remote.subtransactions[0]?.category).toBe(
+          'membership-category-id',
+        );
+        expect(stdout).toHaveLength(1);
+        if (human) {
+          expect(stdout[0]).toContain('1 applied');
+          expect(stdout[0]).toContain('passed validation');
+        } else {
+          expect(result.report).toMatchObject({
+            needsReview: false,
+            fixes: {
+              cancelled: false,
+              changes: [{ status: 'applied', partId: 'actual_member' }],
+            },
+          });
+          expect(result.report.fixes.changes[0]).not.toHaveProperty('snapshot');
+          expect(result.report.fixes.changes[0].to).not.toHaveProperty(
+            'categoryId',
+          );
+        }
+        expect(close).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each(['no', 'quit'] as const)(
+      'leaves declined/cancelled changes untouched (%s)',
+      async (decision) => {
+        confirm.mockResolvedValue(decision);
+        const result = await audit({}, ['--fix']);
+        expect(result.code).toBe(2);
+        expect(result.report.fixes.cancelled).toBe(decision === 'quit');
+        expect(sdk.updateTransaction).not.toHaveBeenCalled();
+        expect(close).toHaveBeenCalledOnce();
+      },
+    );
+
+    it('reports stale changes without writing', async () => {
+      confirm.mockImplementation(async () => {
+        remote.amount += 1;
+        return 'yes';
+      });
+      const result = await audit({}, ['--fix']);
+      expect(result.code).toBe(2);
+      expect(result.report.fixes.changes[0].status).toBe('stale');
+      expect(sdk.updateTransaction).not.toHaveBeenCalled();
+    });
+
+    it('does not prompt or write for an already valid payout', async () => {
+      const part = remote.subtransactions[0];
+      assert.ok(part);
+      part.category = 'membership-category-id';
+      expect((await audit({}, ['--fix'])).code).toBe(0);
+      expect(confirm).not.toHaveBeenCalled();
+      expect(sdk.updateTransaction).not.toHaveBeenCalled();
+    });
+
+    it('does not invoke mutations or sync without --fix', async () => {
+      const result = await audit();
+      expect(result.code).toBe(2);
+      expect(result.report).not.toHaveProperty('fixes');
+      expect(sdk.sync).not.toHaveBeenCalled();
+      expect(sdk.updateTransaction).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+    });
+
+    it('rejects non-interactive fix mode before making connections', async () => {
+      const prompts = await import('./fix-prompts.js');
+      vi.mocked(prompts.assertInteractiveTerminal).mockImplementation(() => {
+        throw new Error('--fix requires an interactive terminal.');
+      });
+      expect((await audit({}, ['--fix'])).code).toBe(1);
+      expect(sdk.init).not.toHaveBeenCalled();
+      expect(stdout).toEqual([]);
+    });
+
+    it('closes the prompt and reports uncertainty rather than success after a sync failure', async () => {
+      sdk.updateTransaction.mockImplementation(async () => {
+        sdk.sync.mockRejectedValue(new Error('synthetic sync failure'));
+        const part = remote.subtransactions[0];
+        assert.ok(part);
+        part.category = 'membership-category-id';
+        return [];
+      });
+      expect((await audit({}, ['--fix'])).code).toBe(1);
+      expect(stdout).toEqual([]);
+      expect(stderr.join(' ')).toContain('unverified');
+      expect(close).toHaveBeenCalledOnce();
+      assert.ok(directory);
+      await expect(access(directory)).resolves.toBeUndefined();
+    });
+  });
 
   describe('human-readable output', () => {
     it('reports a missing deposit with its Stripe payout ID and arrival date', async () => {

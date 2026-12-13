@@ -37,6 +37,7 @@ export async function createPayoutFixture(
     intentMetadata?: Record<string, string>;
     intentApplication?: string;
     paymentIntentFailure?: boolean;
+    checkoutLines?: ReturnType<typeof checkoutLine>[];
   } = {},
 ) {
   return createStripeFixture((url) => {
@@ -156,7 +157,7 @@ export async function createPayoutFixture(
       case '/v1/checkout/sessions/cs_payment/line_items':
         return {
           body: page(
-            [
+            options.checkoutLines ?? [
               checkoutLine('li_member', 'prod_membership', 5000),
               checkoutLine('li_conference', 'prod_conference', 10000),
             ],
