@@ -54,7 +54,13 @@ export async function createPayoutFixture(
                 },
               }
             : { body: page([], url.pathname) }
-          : { body: page(options.payouts ?? [payout()], url.pathname, true) };
+          : {
+              body: page(
+                options.payouts ?? [payout()],
+                url.pathname,
+                options.payouts?.length !== 0,
+              ),
+            };
       case '/v1/products':
         return {
           body: page(

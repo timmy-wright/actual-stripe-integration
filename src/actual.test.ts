@@ -199,16 +199,160 @@ describe('payout validation CLI', () => {
       vi.spyOn(stripeAdapter, 'createStripeClient').mockReturnValue(
         server.stripe,
       );
-      const code = await runCli([...argv, ...extra]);
+      const command = [...argv, ...extra];
+      const code = await runCli(command);
       return {
         code,
-        report: stdout.length ? JSON.parse(stdout[0] ?? '') : undefined,
+        report:
+          stdout.length && !command.includes('--human-output')
+            ? JSON.parse(stdout[0] ?? '')
+            : undefined,
         requests: server.requests,
       };
     } finally {
       await server.close();
     }
   }
+
+  describe('human-readable output', () => {
+    it('reports a missing deposit with its Stripe payout ID and arrival date', async () => {
+      expect((await audit({}, ['--human-output'])).code).toBe(2);
+      expect(stdout).toEqual([
+        '* Stripe transaction po_first on 2026-01-05 missing in Actual (within the searched date range).',
+      ]);
+    });
+
+    it('reports uncoded deposits without a redundant category mismatch', async () => {
+      sdk.getTransactions.mockResolvedValue([
+        deposit({ is_parent: false, subtransactions: [] }),
+      ]);
+      expect((await audit({}, ['--human-output'])).code).toBe(2);
+      expect(stdout).toEqual([
+        '* Stripe transaction po_first on 2026-01-05 not coded in Actual.',
+      ]);
+    });
+
+    it('shows expected and actual category names for an unexpected category', async () => {
+      sdk.getCategories.mockResolvedValue([
+        ...(await sdk.getCategories()),
+        {
+          id: 'other-category-id',
+          name: 'Other',
+          group_id: 'income',
+          hidden: false,
+          is_income: true,
+        },
+      ]);
+      sdk.getTransactions.mockResolvedValue([
+        deposit({
+          subtransactions: deposit().subtransactions.map((line) =>
+            line.category === 'conference-category-id'
+              ? { ...line, category: 'other-category-id' }
+              : line,
+          ),
+        }),
+      ]);
+      expect((await audit({}, ['--human-output'])).code).toBe(2);
+      expect(stdout.join('\n')).toContain(
+        '* Stripe transaction po_first on 2026-01-05 has an unexpected category in Actual. Expected: Income / Conference, Income / Membership, Bank Charges / Stripe Fees. Actual: Income / Membership, Income / Other, Bank Charges / Stripe Fees.',
+      );
+    });
+
+    it('formats positive and negative category amounts as currency decimals', async () => {
+      sdk.getTransactions.mockResolvedValue([
+        deposit({
+          subtransactions: deposit().subtransactions.map((line) => ({
+            ...line,
+            amount:
+              line.id === 'actual_fee'
+                ? -400
+                : line.id === 'actual_conference'
+                  ? 9935
+                  : line.amount,
+          })),
+        }),
+      ]);
+      expect((await audit({}, ['--human-output'])).code).toBe(2);
+      expect(stdout).toEqual([
+        '* Stripe transaction po_first on 2026-01-05 has unexpected category amount NZD 99.35 for Income / Conference in Actual. Expected: NZD 100.00.\n' +
+          '* Stripe transaction po_first on 2026-01-05 has unexpected category amount NZD -4.00 for Bank Charges / Stripe Fees in Actual. Expected: NZD -4.65.',
+      ]);
+    });
+
+    it('retains other review reasons with payout context', async () => {
+      sdk.getTransactions.mockResolvedValue([deposit()]);
+      expect(
+        (
+          await audit({ payouts: [payout({ automatic: false })] }, [
+            '--human-output',
+          ])
+        ).code,
+      ).toBe(2);
+      expect(stdout).toEqual([
+        '* Stripe transaction po_first on 2026-01-05: Manual payouts cannot be itemised by Stripe.',
+      ]);
+    });
+
+    it('does not hide ID-based mismatches when category display names are identical', async () => {
+      const categories = await sdk.getCategories();
+      const membership = categories.find(
+        (category) => category.id === 'membership-category-id',
+      );
+      assert.ok(membership);
+      sdk.getCategories.mockResolvedValue([
+        ...categories,
+        { ...membership, id: 'membership-copy-id' },
+      ]);
+      sdk.getTransactions.mockResolvedValue([
+        deposit({
+          subtransactions: deposit().subtransactions.map((line) =>
+            line.category === 'membership-category-id'
+              ? { ...line, category: 'membership-copy-id' }
+              : line,
+          ),
+        }),
+      ]);
+      const result = await audit(
+        {},
+        ['--human-output'],
+        payoutArgs.map((arg) => (arg === namedConfigPath ? configPath : arg)),
+      );
+      expect(result.code).toBe(2);
+      expect(stdout.join('\n')).toContain(
+        '* Stripe transaction po_first on 2026-01-05 has inconsistent category allocations in Actual. Category IDs differ despite matching display names.',
+      );
+    });
+
+    it('does not claim category errors when Stripe allocation is unresolved', async () => {
+      sdk.getTransactions.mockResolvedValue([deposit()]);
+      expect((await audit({ noCheckout: true }, ['--human-output'])).code).toBe(
+        2,
+      );
+      expect(stdout.join('\n')).toContain(
+        'no unique Checkout Session or invoice product allocation',
+      );
+      expect(stdout.join('\n')).not.toMatch(
+        /unexpected category|not coded|missing in Actual/,
+      );
+    });
+
+    it('summarises successful validation instead of printing JSON', async () => {
+      sdk.getTransactions.mockResolvedValue([deposit()]);
+      expect((await audit({}, ['--human-output'])).code).toBe(0);
+      expect(stdout).toEqual([
+        '1 Stripe payout passed validation against Actual.',
+      ]);
+      expect(stderr).toEqual([]);
+    });
+
+    it('reports an empty selection explicitly', async () => {
+      const result = await audit({ payouts: [] }, ['--human-output']);
+      expect(result.code, stderr.join('\n')).toBe(0);
+      expect(stdout).toEqual([
+        'No Stripe payouts found in the selected date range.',
+      ]);
+    });
+  });
 
   it('resolves version 3 integration payments into the configured Actual category', async () => {
     sdk.getTransactions.mockResolvedValue([
@@ -729,12 +873,18 @@ describe('payout validation CLI', () => {
     expect((await audit()).code).toBe(0);
   });
 
-  it('prints no partial report when a later Stripe page fails', async () => {
-    const result = await audit({ laterPageFailure: true });
-    expect(result.code).toBe(1);
-    expect(stdout).toEqual([]);
-    expect(stderr.join(' ')).toMatch(/Stripe.*403/);
-  });
+  it.each([false, true])(
+    'prints no partial report when a later Stripe page fails (human output: %s)',
+    async (humanOutput) => {
+      const result = await audit(
+        { laterPageFailure: true },
+        humanOutput ? ['--human-output'] : [],
+      );
+      expect(result.code).toBe(1);
+      expect(stdout).toEqual([]);
+      expect(stderr.join(' ')).toMatch(/Stripe.*403/);
+    },
+  );
 
   it('redacts Actual transaction-read errors and removes the private temporary budget', async () => {
     sdk.getTransactions.mockRejectedValue(new Error('private account details'));

@@ -251,6 +251,21 @@ and `1` for invalid input or an operational failure. An empty payout list is
 reported explicitly as `payouts: []`. No partial report is printed on an API
 failure.
 
+Add `--human-output` to `validate-payouts` for readable issue bullets instead of
+JSON:
+
+```text
+* Stripe transaction po_example on 2026-01-05 missing in Actual (within the searched date range).
+* Stripe transaction po_example on 2026-01-05 has unexpected category amount NZD 99.35 for Income / Conference in Actual. Expected: NZD 100.00.
+```
+
+Messages identify the **payout ID and expected arrival date**, not an individual
+payment. Missing or uncoded deposits, unexpected categories, and category amount
+differences get specific messages; other review reasons remain visible.
+Category amounts are shown as currency decimals. Successful and empty selections
+get short summaries. JSON remains the default, and exit codes and error handling
+are unchanged.
+
 No transactions, splits, payees, or categories are changed. The temporary
 budget is removed after success or a handled failure; abrupt termination can
 leave a temporary copy. Reports contain private financial information.

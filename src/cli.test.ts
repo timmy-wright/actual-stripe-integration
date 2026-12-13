@@ -47,6 +47,17 @@ describe('CLI', () => {
     expect(stderr).toEqual([]);
   });
 
+  it.each(['validate', 'validate-actual', 'preview', 'prepare-config'])(
+    'rejects --human-output for %s',
+    async (command) => {
+      expect(await runCli([command, '--human-output'])).toBe(1);
+      expect(stderr.join(' ')).toContain(
+        '--human-output is only supported by validate-payouts.',
+      );
+      expect(stdout).toEqual([]);
+    },
+  );
+
   it('validates the example offline and reports that no connection was made', async () => {
     const path = fileURLToPath(
       new URL('./test/config-v1.yaml', import.meta.url),

@@ -11,6 +11,13 @@ type PayoutBatch = {
   issues: string[];
 };
 type CategoryTotal = { categoryId: string; amount: number };
+export const payoutIssueMessages = {
+  missingActual: 'No matching Actual deposit found in the searched date range.',
+  uncodedActual:
+    'Actual deposit contains uncategorised or invalid split lines.',
+  categoryMismatch:
+    'Actual category totals differ from the expected Stripe allocation.',
+} as const;
 type MatchMethod = 'payout-id' | 'bank-reference' | 'amount-date';
 type Candidate = {
   transaction: ActualTransaction;
@@ -312,7 +319,7 @@ export function buildPayoutReport(
     if (!transaction) {
       issues.push(
         choices.length === 0
-          ? 'No matching Actual deposit found in the searched date range.'
+          ? payoutIssueMessages.missingActual
           : 'Multiple Actual deposits match this payout.',
       );
     } else {
@@ -343,9 +350,7 @@ export function buildPayoutReport(
           'Deposit is coded as a transfer rather than categorised income and fees.',
         );
       if (lines.some((line) => !line.category || line.is_parent))
-        issues.push(
-          'Actual deposit contains uncategorised or invalid split lines.',
-        );
+        issues.push(payoutIssueMessages.uncodedActual);
       actualCategories = categoryTotals(
         lines.map((line) => ({
           categoryId: line.category,
@@ -356,9 +361,7 @@ export function buildPayoutReport(
         allocationComplete &&
         JSON.stringify(expectedCategories) !== JSON.stringify(actualCategories)
       )
-        issues.push(
-          'Actual category totals differ from the expected Stripe allocation.',
-        );
+        issues.push(payoutIssueMessages.categoryMismatch);
     }
     const displayedExpectedCategories = displayCategories(
       expectedCategories,

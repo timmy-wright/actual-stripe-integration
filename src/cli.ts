@@ -15,6 +15,7 @@ import {
   loadConfig,
 } from './config.js';
 import { parseDateRange } from './dates.js';
+import { formatHumanPayoutReport } from './human-output.js';
 import { prepareConfig } from './prepare-config.js';
 import { buildPreview } from './preview.js';
 import {
@@ -36,7 +37,7 @@ const help = `Usage:
   actual-stripe-integration validate --config <path>
   actual-stripe-integration validate-actual --config <path>
   actual-stripe-integration preview --config <path> --from YYYY-MM-DD --to YYYY-MM-DD
-  actual-stripe-integration validate-payouts --config <path> --currency <code> --from YYYY-MM-DD --to YYYY-MM-DD [--date-tolerance-days 3]
+  actual-stripe-integration validate-payouts --config <path> --currency <code> --from YYYY-MM-DD --to YYYY-MM-DD [--date-tolerance-days 3] [--human-output]
 
 validate: Checks YAML mappings offline, without credentials.
 validate-actual: Resolves account/category names or IDs against the Actual budget.
@@ -47,6 +48,7 @@ prepare-config, preview, and validate-payouts require STRIPE_SECRET_KEY.
 Dates are UTC: --from is inclusive and --to is exclusive.
 validate-actual, validate-payouts, and version 2/3 preview require ACTUAL_SERVER_URL, ACTUAL_PASSWORD, and ACTUAL_SYNC_ID.
 validate-payouts selects by payout arrival date and requires a two-decimal budget currency (such as NZD).
+--human-output prints readable payout validation messages instead of JSON; exit codes are unchanged.
 Encrypted budgets also require ACTUAL_ENCRYPTION_PASSWORD.
 Exit codes: 0 = success, 1 = error, 2 = report needs review.
 No command imports transactions. Version 1 preview does not connect to Actual.`;
@@ -107,6 +109,7 @@ export async function runCli(args: string[]): Promise<number> {
         to: { type: 'string' },
         currency: { type: 'string' },
         'date-tolerance-days': { type: 'string' },
+        'human-output': { type: 'boolean' },
       },
       strict: true,
       allowPositionals: true,
@@ -116,6 +119,12 @@ export async function runCli(args: string[]): Promise<number> {
     const options = tokens.filter((token) => token.kind === 'option');
     if (new Set(options.map((token) => token.name)).size !== options.length) {
       throw new Error('Options must not be repeated. Use --help for usage.');
+    }
+    if (
+      values['human-output'] !== undefined &&
+      positionals[0] !== 'validate-payouts'
+    ) {
+      throw new Error('--human-output is only supported by validate-payouts.');
     }
     if (
       positionals[0] !== 'validate-payouts' &&
@@ -235,7 +244,11 @@ export async function runCli(args: string[]): Promise<number> {
         settings.currency,
         settings.dateToleranceDays,
       );
-      console.log(JSON.stringify(report, null, 2));
+      console.log(
+        values['human-output']
+          ? formatHumanPayoutReport(report)
+          : JSON.stringify(report, null, 2),
+      );
       return report.needsReview ? 2 : 0;
     }
     const stripe = stripeClientFromEnvironment();
