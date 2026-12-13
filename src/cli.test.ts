@@ -1,6 +1,10 @@
 import { fileURLToPath } from 'node:url';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runCli } from './cli.js';
+import { parseConfig } from './config.js';
 import * as stripeAdapter from './stripe.js';
 import { balance, createStripeFixture, page } from './test/stripe-fixture.js';
 
@@ -185,27 +189,121 @@ describe('CLI', () => {
     }
   });
 
-  it('returns an operational error without partial JSON or sensitive upstream messages', async () => {
-    const server = await createStripeFixture(() => ({
-      status: 401,
-      body: {
-        error: {
-          type: 'invalid_request_error',
-          message: 'Key sk_test_do_not_print is invalid',
+  it.each([previewArgs, ['prepare-config']])(
+    'returns an operational error without sensitive upstream messages for %j',
+    async (...args) => {
+      const server = await createStripeFixture(() => ({
+        status: 401,
+        body: {
+          error: {
+            type: 'invalid_request_error',
+            message: 'Key sk_test_do_not_print is invalid',
+          },
         },
-      },
+      }));
+      try {
+        vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_fixture_only');
+        vi.spyOn(stripeAdapter, 'createStripeClient').mockReturnValue(
+          server.stripe,
+        );
+        expect(await runCli(args)).toBe(1);
+        expect(stdout).toEqual([]);
+        expect(stderr.join(' ')).toMatch(/Stripe.*401/);
+        expect(stderr.join(' ')).not.toContain('sk_test_');
+      } finally {
+        await server.close();
+      }
+    },
+  );
+
+  it('creates a config from Stripe products without needing an existing config file', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'actual-stripe-cli-'));
+    const output = join(directory, 'generated.yaml');
+    const server = await createStripeFixture((url) => ({
+      body: page(
+        [
+          {
+            id: 'prod_member',
+            object: 'product',
+            active: true,
+            name: 'Membership',
+          },
+        ],
+        url.pathname,
+      ),
     }));
     try {
       vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_fixture_only');
       vi.spyOn(stripeAdapter, 'createStripeClient').mockReturnValue(
         server.stripe,
       );
-      expect(await runCli(previewArgs)).toBe(1);
-      expect(stdout).toEqual([]);
-      expect(stderr.join(' ')).toMatch(/Stripe.*401/);
-      expect(stderr.join(' ')).not.toContain('sk_test_');
+      expect(await runCli(['prepare-config', '--output', output])).toBe(0);
+      expect(parseConfig(await readFile(output, 'utf8')).products).toEqual({
+        prod_member: 'replace-with-actual-category-id',
+      });
+      expect(stdout.join(' ')).toContain(output);
+      expect(stdout.join(' ')).toMatch(/replace.*placeholder/i);
+      expect(stderr).toEqual([]);
     } finally {
       await server.close();
+      await rm(directory, { recursive: true, force: true });
     }
   });
+
+  it('requires a Stripe key for prepare-config', async () => {
+    vi.stubEnv('STRIPE_SECRET_KEY', '');
+    expect(await runCli(['prepare-config'])).toBe(1);
+    expect(stderr.join(' ')).toContain('STRIPE_SECRET_KEY');
+    expect(stdout).toEqual([]);
+  });
+
+  it('reports output-file creation errors without claiming success', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'actual-stripe-cli-'));
+    const output = join(directory, 'missing-directory', 'config.yaml');
+    const server = await createStripeFixture((url) => ({
+      body: page(
+        [
+          {
+            id: 'prod_member',
+            object: 'product',
+            active: true,
+            name: 'Membership',
+          },
+        ],
+        url.pathname,
+      ),
+    }));
+    try {
+      vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_fixture_only');
+      vi.spyOn(stripeAdapter, 'createStripeClient').mockReturnValue(
+        server.stripe,
+      );
+      expect(await runCli(['prepare-config', '--output', output])).toBe(1);
+      expect(stderr.join(' ')).toContain(output);
+      expect(stdout).toEqual([]);
+    } finally {
+      await server.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['prepare-config', '--output', ''],
+    ['prepare-config', '--config', configPath],
+    ['prepare-config', '--from', '2026-01-01'],
+    ['prepare-config', '--to', '2026-02-01'],
+    ['prepare-config', '--output', 'first.yaml', '--output', 'second.yaml'],
+    ['validate', '--config', configPath, '--output', 'unused.yaml'],
+    [...previewArgs, '--output', 'unused.yaml'],
+    ['--help', '--output', 'unused.yaml'],
+  ])(
+    'rejects command-inappropriate arguments %j before network activity',
+    async (...args) => {
+      vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_not_used');
+      const client = vi.spyOn(stripeAdapter, 'createStripeClient');
+      expect(await runCli(args)).toBe(1);
+      expect(client).not.toHaveBeenCalled();
+      expect(stdout).toEqual([]);
+    },
+  );
 });

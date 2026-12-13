@@ -50,6 +50,35 @@ must start with `prod_`. This example contains illustrative placeholder IDs.
 `config.yaml` and `config.local.yaml` are gitignored. Keep local financial
 configuration in these files, not in the committed example.
 
+## Generate mappings from Stripe
+
+Instead of copying `config.example.yaml`, set `STRIPE_SECRET_KEY` in your
+environment and run:
+
+```sh
+npm run dev -- prepare-config
+```
+
+This creates `config.yaml` with a mapping for every Stripe product, including
+archived products. Product names appear as YAML comments; archived products are
+marked. Stripe does not return deleted products.
+
+Replace **all placeholder Actual IDs**: the Stripe account ID, fees category ID,
+and each product's category ID. The generated file passes offline validation,
+but its placeholders are not real Actual IDs.
+
+Use `--output config.local.yaml` to choose another path. The destination directory
+must already exist. Existing files are never overwritten, and an empty product
+catalogue or Stripe API failure leaves no output file. Custom output filenames
+are not automatically gitignored.
+
+Use a restricted Stripe key with **Products read permission**. This command only
+reads Stripe; it does not connect to Actual or change Stripe products. It returns
+exit code `0` after creating the file, or `1` on failure.
+
+The CLI does not load `.env` automatically. For a built CLI with credentials in
+`.env`, use `node --env-file=.env dist/cli.js prepare-config`.
+
 ## Preview Stripe activity
 
 ```sh
@@ -147,7 +176,7 @@ protect any output you choose to redirect to a file.
 
 ## Credentials for future importing
 
-Besides the preview's `STRIPE_SECRET_KEY`, `.env.example` reserves:
+Besides `STRIPE_SECRET_KEY`, `.env.example` reserves:
 
 - `ACTUAL_SERVER_URL`
 - `ACTUAL_PASSWORD`
@@ -175,6 +204,7 @@ invalid arguments, unreadable files, or invalid configuration.
 ## Layout
 
 - `src/config.ts`: YAML parsing and validation.
+- `src/prepare-config.ts`: Stripe product discovery and YAML config generation.
 - `src/dates.ts`: UTC date-range validation.
 - `src/stripe.ts`: read-only Stripe retrieval and product resolution.
 - `src/preview.ts`: allocation and per-currency reconciliation.

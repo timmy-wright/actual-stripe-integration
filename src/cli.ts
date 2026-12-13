@@ -3,19 +3,33 @@ import { parseArgs } from 'node:util';
 import Stripe from 'stripe';
 import { loadConfig } from './config.js';
 import { parseDateRange } from './dates.js';
+import { prepareConfig } from './prepare-config.js';
 import { buildPreview } from './preview.js';
 import { collectMovements, createStripeClient } from './stripe.js';
 
 const help = `Usage:
   actual-stripe-integration --help
+  actual-stripe-integration prepare-config [--output config.yaml]
   actual-stripe-integration validate --config <path>
   actual-stripe-integration preview --config <path> --from YYYY-MM-DD --to YYYY-MM-DD
 
 validate: Checks YAML mappings offline, without credentials.
+prepare-config: Creates YAML from all Stripe products with placeholder Actual IDs.
 preview: Reads Stripe using STRIPE_SECRET_KEY and prints a JSON report.
+prepare-config and preview require STRIPE_SECRET_KEY.
 Dates are UTC: --from is inclusive and --to is exclusive.
 Exit codes: 0 = resolved, 1 = error, 2 = preview needs review.
-Neither command connects to Actual or imports transactions.`;
+No command connects to Actual or imports transactions.`;
+
+function stripeClientFromEnvironment(): Stripe {
+  const secretKey = process.env.STRIPE_SECRET_KEY?.trim();
+  if (!secretKey) {
+    throw new Error(
+      'Set STRIPE_SECRET_KEY to a Stripe key with read permissions.',
+    );
+  }
+  return createStripeClient(secretKey);
+}
 
 export async function runCli(args: string[]): Promise<number> {
   try {
@@ -24,6 +38,7 @@ export async function runCli(args: string[]): Promise<number> {
       options: {
         help: { type: 'boolean', short: 'h' },
         config: { type: 'string', short: 'c' },
+        output: { type: 'string' },
         from: { type: 'string' },
         to: { type: 'string' },
       },
@@ -41,6 +56,7 @@ export async function runCli(args: string[]): Promise<number> {
       values.help &&
       positionals.length === 0 &&
       values.config === undefined &&
+      values.output === undefined &&
       values.from === undefined &&
       values.to === undefined
     ) {
@@ -48,7 +64,31 @@ export async function runCli(args: string[]): Promise<number> {
       return 0;
     }
 
-    if (values.help || positionals.length !== 1 || !values.config?.trim()) {
+    if (values.help || positionals.length !== 1) {
+      throw new Error('Expected one command. Use --help for usage.');
+    }
+
+    if (positionals[0] === 'prepare-config') {
+      if (
+        values.config !== undefined ||
+        values.from !== undefined ||
+        values.to !== undefined ||
+        (values.output !== undefined && !values.output.trim())
+      ) {
+        throw new Error('Expected: prepare-config [--output <path>].');
+      }
+      const output = values.output ?? 'config.yaml';
+      const count = await prepareConfig(stripeClientFromEnvironment(), output);
+      console.log(
+        `Created "${output}" with ${count} product mappings. Replace all placeholder Actual IDs before use.`,
+      );
+      return 0;
+    }
+
+    if (values.output !== undefined) {
+      throw new Error('--output is only supported by prepare-config.');
+    }
+    if (!values.config?.trim()) {
       throw new Error(
         'Expected a command and --config <path>. Use --help for usage.',
       );
@@ -74,14 +114,8 @@ export async function runCli(args: string[]): Promise<number> {
     }
     const range = parseDateRange(values.from, values.to);
     const config = await loadConfig(values.config);
-    const secretKey = process.env.STRIPE_SECRET_KEY?.trim();
-    if (!secretKey) {
-      throw new Error(
-        'Set STRIPE_SECRET_KEY to a Stripe key with read permissions.',
-      );
-    }
     const movements = await collectMovements(
-      createStripeClient(secretKey),
+      stripeClientFromEnvironment(),
       range,
     );
     const report = buildPreview(movements, config, range);
