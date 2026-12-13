@@ -8,6 +8,6 @@ regenerate-config:
 validate-config:
 	node --env-file=.env dist/cli.js validate-actual --config config.yaml
 
-validate-coding:
-	# make validate-coding FROM=2026-01-01 TO=2026-02-01
+validate-payouts:
+	# make validate-payouts FROM=2026-01-01 TO=2026-02-01
 	node --env-file=.env dist/cli.js validate-payouts --config config.yaml --currency "$(CURRENCY)" --from "$(FROM)" --to "$(TO)"
