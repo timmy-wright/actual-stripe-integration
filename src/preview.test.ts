@@ -36,6 +36,7 @@ function movement(overrides: Partial<Movement> = {}): Movement {
     created: range.gte,
     availableOn: range.gte + 86400,
     type: 'charge',
+    reportingCategory: 'charge',
     status: 'available',
     currency: 'nzd',
     amount: 15000,
@@ -182,6 +183,44 @@ describe('preview allocation and reconciliation', () => {
       { kind: 'fee', amount: 30, categoryId: 'stripe-fees' },
     ]);
   });
+
+  it.each([
+    [780, 0, 780, [780]],
+    [-780, 0, -780, [-780]],
+    [780, 30, 750, [780, -30]],
+  ])(
+    'allocates a fee adjustment of %i with recorded fee %i to the configured fee category',
+    (amount, fee, net, expectedAmounts) => {
+      const report = buildPreview(
+        [
+          movement({
+            type: 'adjustment',
+            reportingCategory: 'fee',
+            amount,
+            fee,
+            net,
+            purchase: null,
+          }),
+        ],
+        config,
+        range,
+      );
+      expect(report.needsReview).toBe(false);
+      expect(report.movements[0]?.entries).toMatchObject(
+        expectedAmounts.map((value) => ({
+          kind: 'fee',
+          amount: value,
+          categoryId: 'stripe-fees',
+        })),
+      );
+      expect(report.totals[0]).toMatchObject({
+        ledgerNet: net,
+        proposedNet: net,
+        unresolvedAbsolute: 0,
+        difference: 0,
+      });
+    },
+  );
 
   it.each([
     ['payout', -14535, 'transfer'],

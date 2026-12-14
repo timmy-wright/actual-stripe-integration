@@ -255,6 +255,10 @@ The command downloads a private temporary Actual budget copy and checks:
 - The itemised Stripe net equals the payout amount. Unknown products, ambiguous
   refunds, unsupported activity, and currency mismatches require review.
 
+Adjustments Stripe classifies as `fee`, including application-fee refunds, use
+the configured fees category. Credits reduce fees; debits increase them.
+Other adjustments remain unsupported and require review.
+
 Matching prefers an exact payout ID or supported bank trace reference in
 Actual's imported ID, imported description, notes, or payee name. Without such a
 reference, it requires a Stripe-labelled deposit with the exact amount and a

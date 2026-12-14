@@ -713,6 +713,57 @@ async function fixture(respond: Parameters<typeof createStripeFixture>[0]) {
 }
 
 describe('Stripe read adapter', () => {
+  it('allocates an application-fee refund using its Stripe reporting category without reading product lines', async () => {
+    const server = await fixture((url) => {
+      if (url.pathname === '/v1/balance_transactions') {
+        return {
+          body: page(
+            [
+              balance({
+                type: 'adjustment',
+                reporting_category: 'fee',
+                description: 'Application fee refund for ch_payment',
+                amount: 780,
+                fee: 0,
+                net: 780,
+              }),
+            ],
+            url.pathname,
+          ),
+        };
+      }
+      return {
+        status: 404,
+        body: {
+          error: { message: 'Unexpected product lookup for a fee refund' },
+        },
+      };
+    });
+    const movements = await collectMovements(server.stripe, range);
+    const report = buildPreview(
+      movements,
+      {
+        version: 1,
+        actual: {
+          accountId: 'stripe-account',
+          feesCategoryId: 'configured-fee-category',
+        },
+        products: {},
+      },
+      range,
+    );
+    expect(report.needsReview).toBe(false);
+    expect(report.movements[0]?.entries).toMatchObject([
+      { kind: 'fee', amount: 780, categoryId: 'configured-fee-category' },
+    ]);
+    expect(report.totals[0]).toMatchObject({
+      ledgerNet: 780,
+      proposedNet: 780,
+      unresolvedAbsolute: 0,
+      difference: 0,
+    });
+  });
+
   it('paginates balances and Checkout lines, preserving recorded fees and purchase totals', async () => {
     const server = await fixture((url) => {
       switch (url.pathname) {

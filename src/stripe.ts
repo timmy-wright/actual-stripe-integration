@@ -443,6 +443,7 @@ export async function collectMovements(
       created: balance.created,
       availableOn: balance.available_on,
       type: balance.type,
+      reportingCategory: balance.reporting_category,
       status: balance.status,
       currency: balance.currency,
       amount: balance.amount,

@@ -37,6 +37,7 @@ export type Movement = {
   created: number;
   availableOn: number;
   type: string;
+  reportingCategory: string;
   status: string;
   currency: string;
   amount: number;
@@ -139,7 +140,12 @@ function allocate(movement: Movement, config: IdConfig): PreviewMovement {
 
   if (['payout', 'payout_failure', 'payout_cancel'].includes(movement.type)) {
     add('transfer', movement.amount, null);
-  } else if (['stripe_fee', 'stripe_fx_fee'].includes(movement.type)) {
+  } else if (
+    ['stripe_fee', 'stripe_fx_fee'].includes(movement.type) ||
+    (movement.type === 'adjustment' && movement.reportingCategory === 'fee')
+  ) {
+    // Stripe reports application-fee refunds as adjustments. Preserve the sign
+    // so refunds credit the configured fee category instead of becoming income.
     add('fee', movement.amount, config.actual.feesCategoryId);
   } else if (
     ['charge', 'payment', 'refund', 'payment_refund'].includes(movement.type)
