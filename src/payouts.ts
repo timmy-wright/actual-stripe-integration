@@ -172,6 +172,8 @@ function candidatesFor(
   tolerance: number,
 ): { candidate: Candidate; method: MatchMethod }[] {
   if (batch.payout.currency !== currency) return [];
+  // Payout IDs and bank-trace references share priority. Do not hide reference
+  // conflicts or amount mismatches by falling back to an amount/date match.
   const references = candidates.filter((candidate) =>
     candidate.references.has(batch.payout.id),
   );
@@ -183,6 +185,8 @@ function candidatesFor(
         : 'bank-reference',
     }));
   }
+  // Fallback requires an unreferenced Stripe deposit, the exact amount, and a
+  // date within tolerance of the payout's UTC arrival day.
   return candidates
     .filter(
       ({ transaction, references, text }) =>
@@ -198,6 +202,8 @@ function candidatesFor(
     .map((candidate) => ({ candidate, method: 'amount-date' }));
 }
 
+// Match bank deposits independently of category allocation, checking all payouts
+// together so shared deposits and conflicting references require review.
 function matchPayouts(
   batches: PayoutBatch[],
   actual: Pick<
@@ -228,6 +234,8 @@ function matchPayouts(
       ]
         .filter(Boolean)
         .join('\n');
+      // Retain IDs outside this batch too, so fallback cannot claim a deposit
+      // that explicitly belongs to another payout.
       const payoutIds = new Set(text.match(/\bpo_[a-zA-Z0-9_]+\b/g) ?? []);
       const references = new Set(payoutIds);
       for (const { payout } of batches) {
@@ -244,6 +252,8 @@ function matchPayouts(
     batch,
     choices: candidatesFor(batch, candidates, currency, dateToleranceDays),
   }));
+  // Count every candidate, including ambiguous choices, before selecting any
+  // deposit. Greedy selection would make the result depend on payout order.
   const uses = new Map<string, number>();
   for (const { choices } of matches) {
     for (const { candidate } of choices)
@@ -375,6 +385,8 @@ export function analyzePayouts(
       expectedCategories = categoryTotals(entries);
       allocationComplete = issues.length === 0;
     }
+    // Allocation completeness describes Stripe data alone; deposit-matching
+    // failures still block validation and repairs without changing that flag.
     for (const issue of match.issues) block(issue);
     let actualCategories: CategoryTotal[] = [];
     let lines: ActualTransaction[] = [];
